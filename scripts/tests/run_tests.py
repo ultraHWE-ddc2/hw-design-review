@@ -300,7 +300,7 @@ class CleanPilot(Base):
         expected = [
             ("R-VAL-001", "1.2.0"), ("R-CONN-001", "1.0.0"), ("R-CONN-002", "1.9.0"), ("R-CONN-003", "1.1.0"),
             ("R-NAME-001", "1.2.0"), ("R-PORT-001", "1.1.0"), ("R-BOM-001", "1.2.0"), ("R-BOM-002", "1.0.0"),
-            ("R-BOM-003", "1.10.0"), ("R-BOM-004", "1.2.0"), ("R-BOM-005", "1.2.0"), ("R-BOM-006", "1.0.0"),
+            ("R-BOM-003", "1.11.0"), ("R-BOM-004", "1.2.0"), ("R-BOM-005", "1.2.0"), ("R-BOM-006", "1.0.0"),
             ("R-VAR-001", "1.4.0"), ("R-VAR-002", "1.10.0"), ("R-VAR-003", "1.4.0"),
         ]
         self.assertEqual([(r.rule_id, r.version) for r in RULES_1A], expected)
@@ -3507,10 +3507,12 @@ class Round11(Base):
             run = self._r1(design_value, bom_value, "ok" + design_value + bom_value)
             self.assertIn(subject, run.evaluated, (design_value, bom_value))
             self.assertEqual(failed_subjects(run) | indeterminate_subjects(run), set(), (design_value, bom_value))
-        # A text that is not a number at all (a part number in the value field of a resistor).
+        # A text that is not a number at all (a part number in the value field of a resistor). Round 12,
+        # point 1: textual agreement is evidence, not an established nominal value, so it is indeterminate.
         same = self._r1("CRCW060310K0FKEA", "CRCW060310K0FKEA", "p")
-        self.assertIn(subject, same.evaluated)
-        self.assertEqual(failed_subjects(same) | indeterminate_subjects(same), set())
+        self.assertEqual(indeterminate_subjects(same), {subject})
+        self.assertIn("the texts agree ('CRCW060310K0FKEA') but neither is read as a value in the declared quantity (ohm)",
+                      same.indeterminates[0].message)
         case_only = compare_values("crcw0603-4m7", "CRCW0603-4M7", ("netlist", "BOM"), expected_unit="ohm", unit_required=True)
         self.assertIsNone(case_only.match)
         self.assertIn("differ only in case", case_only.reason)
@@ -3656,9 +3658,15 @@ class Round11(Base):
         self.assertIn("nominal design guidance", checks["L-1"].title)
 
         def established(s):
-            s["controller"] = dict(s["controller"], fsw_bounds_hz={"min": 480e3, "typ": 520e3, "max": 560e3, "source": "test"})
+            # Round 12 (A-79 to A-81): every bound a check rests on, with a value the arithmetic passes
+            # against. The gate charge is specified at 10 V, above the 5.3 V VCC maximum.
+            s["controller"] = dict(s["controller"], fsw_bounds_hz={"min": 480e3, "typ": 520e3, "max": 560e3, "source": "test"},
+                                   ton_min_max_s={"value": 110e-9, "basis": "datasheet", "source": "test"},
+                                   toff_min_max_s={"value": 150e-9, "basis": "datasheet", "source": "test"})
             s["inductor"]["i_sat_min_over_temperature_a"] = {"value": 24.0, "basis": "datasheet", "source": "test"}
-            s["mosfet"] = dict(s["mosfet"], qg_c=dict(s["mosfet"]["qg_c"], at_vgs_v=5.0))
+            s["inductor"]["i_rms_rated_a"] = {"value": 20.0, "at_ambient_c": 85, "rise_c": 40, "basis": "datasheet", "source": "test"}
+            s["inductor"]["l_min_over_current_h"] = {"value": 4.7e-6 * 0.8, "basis": "datasheet", "source": "test"}
+            s["mosfet"] = dict(s["mosfet"], qg_c=dict(s["mosfet"]["qg_c"], at_vgs_v=10.0))
 
         sure = self._buck(established)
         for ident in ("D-1", "L-2", "I-1", "Q-2"):
@@ -3669,6 +3677,201 @@ class Round11(Base):
         self.assertEqual(self._buck(too_small)["I-1"].verdict, buck.FINDING)
         markdown = buck.to_markdown(buck.load_stage(EXAMPLE_STAGE, PARTS), list(checks.values()))
         self.assertIn("An OK here is a static or nominal comparison on the stated inputs", markdown)
+
+
+# --------------------------------------------------------------------------- review round 12 (A-77 to A-81, points 1 to 4)
+
+
+class Round12(Base):
+    """Astra's round 12 reproductions. Each bound is tested for its effect, not its presence."""
+
+    def _r1(self, design_value: str, bom_value: str, tag: str):
+        d = pilot_design()
+        component(d, "R1")["value"] = design_value
+        rows = [r for r in pilot_bom_rows() if not r[0].startswith("R1")]
+        rows += [["R1", "1", bom_value, "R_0402", "Yageo", "RC", ""], ["R4", "1", "10k", "R_0402", "Yageo", "RC0402-10K", ""]]
+        return run_one("R-BOM-003", build_inputs(self.ws, d, bom_rows=rows, tag=tag))
+
+    def _cmp(self, a: str, b: str):
+        return compare_values(a, b, ("netlist", "BOM"), letter_point=True, expected_unit="ohm", unit_required=True)
+
+    def test_a77_split_numbers_are_read_whole_or_left_undecided(self):
+        subject = "variant:BASE:refdes:R1"
+        # Was a pass on the leading number with "R 5" noted as text. The split marker form is now one value.
+        self.assertEqual(failed_subjects(self._r1("10", "10 R 5", "a")), {subject})
+        self.assertEqual(failed_subjects(self._r1("10", "10 k5", "b")), {subject})
+        for a, b in (("10.5", "10 R 5"), ("10R5", "10 R 5"), ("4.7k", "4 k 7"), ("10.5k", "10 k5"), ("2.2", "2 R 2")):
+            self.assertIs(self._cmp(a, b).match, True, (a, b))  # positive controls: the joined form agrees
+        # A fraction is one token: a power rating when it ends in W, otherwise unread, never two numbers.
+        half = self._cmp("1", "1/2 Ohm")
+        self.assertIsNone(half.match)
+        self.assertIn("BOM is not read as a number", half.reason)
+        self.assertIs(self._cmp("10k 1/4W", "10k 0.25W").match, True)
+        # Numeric text after the value is undecided before any nominal comparison (point 4): neither a pass
+        # nor a definite mismatch is claimed on a partial parse.
+        for a, b, text in (("10", "10 5", "'5'"), ("10.5", "10 5", "'5'"), ("10", "10 2Ohm", "'2Ohm'")):
+            r = self._cmp(a, b)
+            self.assertIsNone(r.match, (a, b))
+            self.assertIn(f"numeric text after its value that was not interpreted ({text})", r.reason, (a, b))
+        self.assertIn(subject, indeterminate_subjects(self._r1("10", "10 5", "c")))
+        # Package codes and part-number fragments are still text, not continuations.
+        for a, b in (("10k 0402", "10k"), ("10k 1206", "10k"), ("10k AEC-Q200", "10k")):
+            self.assertIs(self._cmp(a, b).match, True, (a, b))
+        self.assertIs(self._cmp("10k", "22k 5").match, None)  # undecided wins over "differs": the text may change either side
+
+    def test_round12_points_1_to_3_identical_text_exponent_and_grade_letters(self):
+        subject = "variant:BASE:refdes:R1"
+        # Point 1: identical texts that neither side reads as a value are evidence, not a nominal agreement.
+        same = self._cmp("10R5F", "10R5F")
+        self.assertIsNone(same.match)
+        self.assertIn("the texts agree ('10R5F') but neither is read as a value in the declared quantity (ohm)", same.reason)
+        self.assertEqual(indeterminate_subjects(self._r1("10R5F", "10R5F", "p1")), {subject})
+        self.assertIs(self._cmp("10R5", "10R5").match, True)                       # a readable form still agrees
+        self.assertTrue(values_match("CRCW0603", "crcw0603", identifier=True))     # identifiers are unchanged
+        # Point 2: an unsigned exponent is a number on a numeric part class, and only there.
+        self.assertIs(self._cmp("1000", "1E3").match, True)
+        self.assertIs(self._cmp("1000", "1e3").match, True)
+        self.assertIs(self._cmp("1200", "1E3").match, False)
+        self.assertIsNone(compare_values("1000", "1E3", expected_unit="ohm", unit_required=True).match)  # no numeric class
+        self.assertIs(parse_value("1E3", letter_point=False).number, None)
+        # Point 3: a single letter written apart after the value may be a tolerance grade, not a unit.
+        grade = self._cmp("10k", "10k F")
+        self.assertIsNone(grade.match)
+        self.assertIn("may be a tolerance grade rather than a unit", grade.reason)
+        self.assertEqual(indeterminate_subjects(self._r1("10k", "10k F", "p3")), {subject})
+        self.assertIs(self._cmp("10k", "10k J").match, True)  # J is no unit letter: it was never a false failure; a note only
+        self.assertIs(self._cmp("10k", "10kF").match, False)                     # attached, it is a unit (A-64)
+        self.assertIs(self._cmp("4k7 H", "4k7").match, False)                    # H is not a grade letter (A-71)
+        self.assertIs(self._cmp("10k", "10 k Ohm").match, True)                   # a real unit written apart still joins
+
+    def test_a78_one_reference_per_instance(self):
+        good = edif_text(pilot_design())
+        anchor = "(Instance U1\n            (viewRef NetlistView"
+        self.assertEqual(good.count(anchor), 1)
+        extra_view = good.replace(anchor, "(Instance U1\n            (viewRef OtherView\n              (cellRef DOES_NOT_EXIST\n"
+                                          "                (libraryRef COMPONENT_LIB)\n              )\n            )\n"
+                                          "            (viewRef NetlistView")
+        with self.assertRaises(EdifError) as caught:  # was accepted: the later reference overwrote the earlier one
+            parse_altium_edif(extra_view)
+        self.assertIn("U1 has more than one view reference; one is supported", str(caught.exception))
+        self.assertIn("U1 has more than one cell reference; one is supported", str(caught.exception))
+        cell_anchor = "(viewRef NetlistView\n              (cellRef CELL_U1"
+        self.assertEqual(good.count(cell_anchor), 1)
+        extra_cell = good.replace(cell_anchor, "(viewRef NetlistView\n              (cellRef DOES_NOT_EXIST\n"
+                                               "                (libraryRef COMPONENT_LIB)\n              )\n              (cellRef CELL_U1")
+        with self.assertRaises(EdifError) as caught:
+            parse_altium_edif(extra_cell)
+        self.assertIn("U1 has more than one cell reference", str(caught.exception))
+        self.assertEqual(len(parse_altium_edif(good).nets), 11)  # positive control
+        # Through the rule: the altered file is refused as bad input, so R-VAL-001 cannot pass on it.
+        path = self.ws.root / "double.EDF"
+        path.write_bytes(extra_view.encode("cp1252"))
+        with self.assertRaises(ConnectivityReportError):
+            load_connectivity(path, EdifReport.REGEX)
+
+    def _buck(self, change):
+        stage = buck.load_stage(EXAMPLE_STAGE, PARTS)
+        change(stage)
+        return {c.ident: c for c in buck.review(stage)}
+
+    @staticmethod
+    def _fsw(s):
+        s["controller"] = dict(s["controller"], fsw_bounds_hz={"min": 490e3, "typ": 500e3, "max": 510e3, "source": "test"})
+
+    def test_a79_saturation_and_heat_bounds_are_used_not_only_present(self):
+        def tiny_bound(s):
+            self._fsw(s)
+            s["inductor"]["i_sat_min_over_temperature_a"] = {"value": 1.0, "basis": "datasheet", "source": "test"}
+        tiny = self._buck(tiny_bound)["L-2"]
+        self.assertEqual(tiny.verdict, buck.FINDING)  # was OK at 12.6 A against a 1 A bound
+        self.assertIn("of the guaranteed bound", dict(tiny.numbers)["Peak current at full load, worst ripple"])
+
+        def sat_only(s):
+            self._fsw(s)
+            s["inductor"]["i_sat_min_over_temperature_a"] = {"value": 30.0, "basis": "datasheet", "source": "test"}
+            s["inductor"]["l_min_over_current_h"] = {"value": 4.0e-6, "basis": "datasheet", "source": "test"}
+        sat = self._buck(sat_only)["L-2"]
+        self.assertEqual(sat.verdict, buck.VERIFY)  # a saturation bound does not establish a thermal bound
+        self.assertIn("a rated RMS current with its ambient and rise conditions is not on record", sat.summary)
+
+        def both(s):
+            sat_only(s)
+            s["inductor"]["i_rms_rated_a"] = {"value": 20.0, "at_ambient_c": 85, "rise_c": 40, "basis": "datasheet", "source": "test"}
+        ok = self._buck(both)["L-2"]
+        self.assertEqual(ok.verdict, buck.OK)
+        self.assertIn("rated RMS 20 A at 85 C ambient, 40 K rise", ok.summary)
+
+        def heat_too_small(s):
+            both(s)
+            s["inductor"]["i_rms_rated_a"]["value"] = 5.0
+        self.assertEqual(self._buck(heat_too_small)["L-2"].verdict, buck.FINDING)  # changing the bound's value changes the result
+
+        def no_ripple_bound(s):
+            both(s)
+            del s["inductor"]["l_min_over_current_h"]
+        self.assertEqual(self._buck(no_ripple_bound)["L-2"].verdict, buck.VERIFY)  # the peak rests on an unbounded ripple
+
+    def test_a80_ripple_uses_the_inductance_lower_bound(self):
+        def low_inductance(s):
+            self._fsw(s)
+            s["inductor"]["l_min_over_current_h"] = {"value": 0.47e-6, "basis": "datasheet", "source": "test"}
+        i1 = self._buck(low_inductance)["I-1"]
+        self.assertEqual(i1.verdict, buck.FINDING)  # was OK on the zero-current inductance; 41.7 A ripple needs 38.6 A
+        self.assertIn("at least 38.6 A", i1.summary)
+        self.assertIn("0.47 uH lower bound over current", i1.summary)
+        unbounded = self._buck(self._fsw)["I-1"]
+        self.assertEqual(unbounded.verdict, buck.VERIFY)  # frequency bounds alone: the ripple is still an estimate
+        self.assertIn("zero-current figure", unbounded.summary)
+
+        def sane_bound(s):
+            self._fsw(s)
+            s["inductor"]["l_min_over_current_h"] = {"value": 4.0e-6, "basis": "datasheet", "source": "test"}
+        self.assertEqual(self._buck(sane_bound)["I-1"].verdict, buck.OK)  # positive control
+        # The same ripple figure feeds L-2 and I-3: the peak rises to 30.8 A (still under the typical 35 A
+        # saturation figure, so VERIFY, not a finding, without a guaranteed bound to compare with).
+        l2 = self._buck(low_inductance)["L-2"]
+        self.assertEqual(l2.verdict, buck.VERIFY)
+        self.assertIn("30.8 A", dict(l2.numbers)["Peak current at full load, worst ripple"])
+
+    def test_a81_gate_charge_condition_must_cover_the_drive(self):
+        def at(vgs):
+            def change(s):
+                self._fsw(s)
+                s["mosfet"] = dict(s["mosfet"], qg_c=dict(s["mosfet"]["qg_c"], at_vgs_v=vgs))
+            return change
+        low = self._buck(at(1.0))["Q-2"]
+        self.assertEqual(low.verdict, buck.VERIFY)  # was OK: the field was only tested for presence
+        self.assertIn("specified at 1 V, below the 5.3 V the drive can reach", low.summary)
+        self.assertEqual(self._buck(at(5.0))["Q-2"].verdict, buck.VERIFY)  # below the VCC maximum of 5.3 V
+        self.assertEqual(self._buck(at(5.3))["Q-2"].verdict, buck.OK)
+        self.assertEqual(self._buck(at(10.0))["Q-2"].verdict, buck.OK)      # positive control: the usual datasheet condition
+
+        def bias_rail(s):
+            at(5.3)(s)
+            s["netlist"]["vccx_rail_v"]["value"] = 6.0  # with VCCX powered the drive is the bias rail
+        self.assertEqual(self._buck(bias_rail)["Q-2"].verdict, buck.VERIFY)
+        self.assertIn("below the 6 V the drive can reach", self._buck(bias_rail)["Q-2"].summary)
+
+    def test_d1_needs_maximum_on_and_off_times(self):
+        d1 = self._buck(self._fsw)["D-1"]
+        self.assertEqual(d1.verdict, buck.VERIFY)
+        self.assertIn("typical figures, not maxima", d1.summary)
+
+        def timing(s):
+            self._fsw(s)
+            s["controller"] = dict(s["controller"], ton_min_max_s={"value": 110e-9, "basis": "datasheet", "source": "test"},
+                                   toff_min_max_s={"value": 150e-9, "basis": "datasheet", "source": "test"})
+        self.assertEqual(self._buck(timing)["D-1"].verdict, buck.OK)
+
+        def slow(s):
+            timing(s)
+            s["controller"]["ton_min_max_s"]["value"] = 400e-9  # 2 x 400 ns exceeds the 392 ns on-time at 60 V in
+        self.assertEqual(self._buck(slow)["D-1"].verdict, buck.FINDING)  # the maximum is used in the comparison
+
+    def test_example_stage_is_unchanged(self):
+        checks = self._buck(lambda s: None)
+        self.assertEqual(sorted(i for i, c in checks.items() if c.verdict == buck.OK),
+                         ["C-2", "M-1", "N-2", "P-1", "P-2", "P-3", "Q-1", "V-1"])
 
 
 if __name__ == "__main__":

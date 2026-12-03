@@ -238,8 +238,21 @@ def review(p: dict) -> list[Check]:
     fsw_guaranteed = bool(ctrl.get("fsw_bounds_hz"))
     if fsw_guaranteed:
         f_lo, f_mid, f_hi = (ctrl["fsw_bounds_hz"][k] for k in ("min", "typ", "max"))
-    sat_guaranteed = bool(ind.get("i_sat_min_over_temperature_a"))
+    # Each bound is used in the arithmetic it governs, not only tested for presence (A-79 to A-81):
+    #  - i_sat_min_over_temperature_a: guaranteed saturation current, compared with the peak;
+    #  - i_rms_rated_a: guaranteed RMS (heating) rating with its ambient and rise conditions;
+    #  - l_min_over_current_h: inductance lower bound over the current excursion, which sets the
+    #    worst-case ripple, and through it the peak, the current-limit need and the RMS current;
+    #  - ton_min_max_s / toff_min_max_s: maximum of the minimum on- and off-times, for D-1.
+    sat_bound = ind.get("i_sat_min_over_temperature_a")
+    heat_bound = ind.get("i_rms_rated_a")
+    l_bound_entry = ind.get("l_min_over_current_h")
+    sat_guaranteed = bool(sat_bound)
+    heat_guaranteed = bool(heat_bound)
+    ripple_bounded = fsw_guaranteed and bool(l_bound_entry)
     ESTIMATED = "This rests on the estimated switching frequency, which is not a guaranteed bound."
+    RIPPLE_ESTIMATED = ("The ripple rests on the inductance at the bottom of its tolerance band, a zero-current "
+                        "figure, not a bound over the current excursion.")
 
     def capped(verdict: str, *established: bool) -> str:
         """OK only when every input the check rests on is an established bound; otherwise VERIFY."""
@@ -262,13 +275,19 @@ def review(p: dict) -> list[Check]:
     d_min, d_max = duty(vout, vin_max), duty(vout, vin_min)
     t_on_min = d_min / f_hi
     t_off_min = (1 - d_max) / f_hi
-    vin_dropout = vout / (1 - val(ctrl["toff_min_s"]) * f_hi)
-    ok = t_on_min > 2 * val(ctrl["ton_min_s"]) and t_off_min > val(ctrl["toff_min_s"])
+    # The datasheet's minimum on- and off-times are typical figures unless the record carries
+    # their maximum; the comparison uses the maximum when it is on record, and OK needs it.
+    ton_limit = val(ctrl["ton_min_max_s"]) if ctrl.get("ton_min_max_s") else val(ctrl["ton_min_s"])
+    toff_limit = val(ctrl["toff_min_max_s"]) if ctrl.get("toff_min_max_s") else val(ctrl["toff_min_s"])
+    timing_guaranteed = bool(ctrl.get("ton_min_max_s")) and bool(ctrl.get("toff_min_max_s"))
+    vin_dropout = vout / (1 - toff_limit * f_hi)
+    ok = t_on_min > 2 * ton_limit and t_off_min > toff_limit
     checks.append(Check(
-        "D-1", "Duty cycle against minimum on-time and off-time", capped(OK if ok else FINDING, fsw_guaranteed),
-        f"At {vin_max:g} V in, the on-time is {t_on_min * 1e9:.0f} ns against a {val(ctrl['ton_min_s']) * 1e9:.0f} ns minimum; "
-        f"at {vin_min:g} V in, the off-time is {t_off_min * 1e9:.0f} ns against {val(ctrl['toff_min_s']) * 1e9:.0f} ns."
-        + ("" if fsw_guaranteed else " " + ESTIMATED),
+        "D-1", "Duty cycle against minimum on-time and off-time", capped(OK if ok else FINDING, fsw_guaranteed, timing_guaranteed),
+        f"At {vin_max:g} V in, the on-time is {t_on_min * 1e9:.0f} ns against a {ton_limit * 1e9:.0f} ns minimum; "
+        f"at {vin_min:g} V in, the off-time is {t_off_min * 1e9:.0f} ns against {toff_limit * 1e9:.0f} ns."
+        + ("" if fsw_guaranteed else " " + ESTIMATED)
+        + ("" if timing_guaranteed else " The on- and off-time limits on record are typical figures, not maxima."),
         [("Duty cycle", f"{d_min:.3f} to {d_max:.3f}"),
          ("Input below which fixed-frequency regulation is lost", f"{vin_dropout:.1f} V (ideal, no drops)")],
         ["D = Vout / Vin; ton = D / fsw; toff = (1 - D) / fsw", ctrl["ton_min_s"]["source"]],
@@ -277,8 +296,11 @@ def review(p: dict) -> list[Check]:
     # ---------------------------------------------------------------- inductor ripple
     l_nom = val(ind["l_h"])
     l_low = l_nom * (1 - ind["l_h"]["tol"])
+    # The worst-case ripple uses the inductance lower bound over the current excursion when the
+    # record has one; the tolerance band at zero current is only an estimate of it (A-80).
+    l_worst = val(l_bound_entry) if l_bound_entry else l_low
     di_nom = ripple_pp(vout, vin_nom, l_nom, fsw)
-    di_max = ripple_pp(vout, vin_max, l_low, f_lo)
+    di_max = ripple_pp(vout, vin_max, l_worst, f_lo)
     r_nom, r_max = di_nom / iout, di_max / iout
     g = ctrl["ripple_ratio_guidance"]
     in_band = g["min"] <= r_nom <= g["max"]
@@ -296,18 +318,39 @@ def review(p: dict) -> list[Check]:
     i_rms = math.sqrt(iout ** 2 + di_max ** 2 / 12)
     sat20, sat30, heat = val(ind["i_sat_20pct_a"]), val(ind["i_sat_30pct_a"]), val(ind["i_heat_a"])
     p_dcr = i_rms ** 2 * ind["dcr_ohm"]["max"]
+    # Against guaranteed figures the comparison is direct: the peak against the saturation bound
+    # over temperature, the RMS against the rated RMS current under its stated conditions (A-79).
+    # Against typical figures it is a screening comparison with a fifth to spare, never OK.
+    sat_min = val(sat_bound) if sat_bound else None
+    rms_rated = val(heat_bound) if heat_bound else None
+    breaks_bound = (sat_min is not None and i_peak_load > sat_min) or (rms_rated is not None and i_rms > rms_rated)
+    if i_peak_load > sat30 or i_rms > heat or breaks_bound:
+        l2_verdict = FINDING
+    elif sat_min is not None and rms_rated is not None:
+        l2_verdict = capped(OK, ripple_bounded)
+    else:
+        l2_verdict = VERIFY  # typical figures, whatever the margin: a comparison, not a bound
+    bound_text = ((f" Guaranteed: saturation {sat_min:g} A over temperature" if sat_min is not None else "")
+                  + (f"; rated RMS {rms_rated:g} A at {heat_bound.get('at_ambient_c', '?')} C ambient, "
+                     f"{heat_bound.get('rise_c', '?')} K rise" if rms_rated is not None else "")
+                  + ("." if sat_min is not None or rms_rated is not None else ""))
     checks.append(Check(
-        "L-2", "Inductor current at full load",
-        FINDING if i_peak_load > sat30 or i_rms > heat else
-        capped(OK if i_peak_load < 0.8 * sat20 and i_rms < 0.8 * heat else VERIFY, fsw_guaranteed, sat_guaranteed),
-        f"Peak {i_peak_load:.1f} A against {sat20:g} A saturation (20% drop); RMS {i_rms:.1f} A against a {heat:g} A heat rating."
-        + ("" if fsw_guaranteed and sat_guaranteed else
-           " The saturation and heat figures are typical values at 25 C and the ripple uses the estimated frequency, "
-           "so this is a comparison, not a guaranteed margin."),
-        [("Peak current at full load, worst ripple", f"{i_peak_load:.1f} A ({i_peak_load / sat20:.0%} of saturation current)"),
-         ("RMS current", f"{i_rms:.1f} A ({i_rms / heat:.0%} of heat rating)"),
+        "L-2", "Inductor current at full load", l2_verdict,
+        f"Peak {i_peak_load:.1f} A against {sat20:g} A saturation (20% drop, typical); RMS {i_rms:.1f} A against a {heat:g} A "
+        f"heat rating (typical)." + bound_text
+        + ("" if sat_min is not None and rms_rated is not None else
+           " The saturation and heat figures are typical values at 25 C"
+           + ("" if sat_min is not None else "; a guaranteed saturation current over temperature is not on record")
+           + ("" if rms_rated is not None else "; a rated RMS current with its ambient and rise conditions is not on record")
+           + ", so this is a comparison, not a guaranteed margin.")
+        + ("" if ripple_bounded else " " + (ESTIMATED if not fsw_guaranteed else RIPPLE_ESTIMATED)),
+        [("Peak current at full load, worst ripple", f"{i_peak_load:.1f} A ({i_peak_load / sat20:.0%} of typical saturation current"
+          + (f"; {i_peak_load / sat_min:.0%} of the guaranteed bound" if sat_min else "") + ")"),
+         ("RMS current", f"{i_rms:.1f} A ({i_rms / heat:.0%} of typical heat rating"
+          + (f"; {i_rms / rms_rated:.0%} of the rated RMS current" if rms_rated else "") + ")"),
          ("Copper loss at maximum DCR, 25 C", f"{p_dcr:.2f} W")],
-        ["Ipeak = Iout + dI / 2; Irms = sqrt(Iout^2 + dI^2 / 12)", ind["i_sat_20pct_a"]["source"], ind["i_heat_a"]["source"]],
+        ["Ipeak = Iout + dI / 2; Irms = sqrt(Iout^2 + dI^2 / 12)", ind["i_sat_20pct_a"]["source"], ind["i_heat_a"]["source"]]
+        + ([sat_bound["source"]] if sat_bound else []) + ([heat_bound["source"]] if heat_bound else []),
     ))
 
     # ---------------------------------------------------------------- current limit against load and saturation
@@ -320,9 +363,10 @@ def review(p: dict) -> list[Check]:
     overshoot = vin_max / l_low * val(ctrl["t_delay_isns_s"])  # output shorted: the whole input is across the inductor
     worst_peak = lim_max + overshoot
     checks.append(Check(
-        "I-1", "Current limit against the load", capped(OK if lim_min >= need else FINDING, fsw_guaranteed),
-        f"The limit trips at {lim_min:.1f} A at its lowest; the datasheet asks for at least {need:.1f} A (25% above the full-load peak)."
-        + ("" if fsw_guaranteed else " " + ESTIMATED),
+        "I-1", "Current limit against the load", capped(OK if lim_min >= need else FINDING, ripple_bounded),
+        f"The limit trips at {lim_min:.1f} A at its lowest; the datasheet asks for at least {need:.1f} A (25% above the full-load peak"
+        + (f", with the inductance at its {l_worst * 1e6:.2f} uH lower bound over current" if l_bound_entry else "") + ")."
+        + ("" if ripple_bounded else " " + (ESTIMATED if not fsw_guaranteed else RIPPLE_ESTIMATED)),
         [("Peak current limit, min / typ / max", f"{lim_min:.1f} / {lim_typ:.1f} / {lim_max:.1f} A"),
          ("Limit, typical, as a multiple of the rated load", f"{(lim_typ - di_nom / 2) / iout:.1f} x")],
         ["Ilimit = Vcs / Rshunt", th["source"], ctrl["current_limit_margin_guidance"]["source"], rs["part"]],
@@ -387,7 +431,7 @@ def review(p: dict) -> list[Check]:
     elif p_shunt_load > p_limit_ratio * p_rating or p_shunt_limit > p_limit_ratio * p_rating or not bounded:
         verdict = VERIFY
     else:
-        verdict = capped(OK, fsw_guaranteed)
+        verdict = capped(OK, ripple_bounded)
     checks.append(Check(
         "I-3", "Shunt resistor power", verdict,
         f"{p_shunt_load:.2f} W at full load and "
@@ -482,16 +526,28 @@ def review(p: dict) -> list[Check]:
         [fet["vds_max_v"]["source"], "Limit used: placeholder policy value, to be replaced"],
     ))
     i_gate = 2 * fet["qg_c"]["max"] * f_hi
+    # Gate charge rises with gate voltage, so a Qg figure bounds the drive current only when it was
+    # taken at a gate voltage at or above the highest the drive can reach: the VCC regulator's
+    # maximum, or the bias rail when VCCX is powered. A populated condition field is not enough;
+    # its value is compared with the drive (A-81).
+    drive_max = vccx if vccx else ctrl["vcc_v"]["max"]
+    qg_vgs = fet["qg_c"].get("at_vgs_v")
+    qg_applicable = qg_vgs is not None and qg_vgs >= drive_max
     checks.append(Check(
         "Q-2", "Gate-drive current",
-        capped(OK if i_gate <= 0.8 * val(ctrl["ivcc_max_a"]) else VERIFY, fsw_guaranteed, bool(fet["qg_c"].get("at_vgs_v"))),
+        capped(OK if i_gate <= 0.8 * val(ctrl["ivcc_max_a"]) else VERIFY, fsw_guaranteed, qg_applicable),
         f"Two MOSFETs at {f_hi / 1e3:.0f} kHz draw about {i_gate * 1e3:.0f} mA of gate current; the VCC regulator is specified to "
         f"{val(ctrl['ivcc_max_a']) * 1e3:.0f} mA."
-        + ("" if fsw_guaranteed and fet["qg_c"].get("at_vgs_v") else
-           " The frequency is an estimate and the gate charge is on record without the gate voltage it applies to.")
+        + ("" if fsw_guaranteed else " The frequency is an estimate.")
+        + ("" if qg_applicable else
+           (" The gate charge is on record without the gate voltage it applies to." if qg_vgs is None else
+            f" The gate charge is specified at {qg_vgs:g} V, below the {drive_max:g} V the drive can reach, so it is not an "
+            "upper bound for this drive."))
         + (" With VCCX powered, this current comes from the bias rail instead." if vccx else ""),
-        [("Gate current, from the figures on record", f"{i_gate * 1e3:.0f} mA")],
-        ["Igate = 2 x Qg x fsw", fet["qg_c"]["source"], ctrl["ivcc_max_a"]["source"]],
+        [("Gate current, from the figures on record", f"{i_gate * 1e3:.0f} mA"),
+         ("Highest gate-drive voltage", f"{drive_max:g} V" + (f"; Qg specified at {qg_vgs:g} V" if qg_vgs is not None else ""))],
+        ["Igate = 2 x Qg x fsw", fet["qg_c"]["source"], ctrl["ivcc_max_a"]["source"],
+         ctrl["vcc_v"]["source"] if not vccx else net["vccx_rail_v"]["source"]],
     ))
     rds = fet["rds_on_4v5_ohm"]["max"]
     p_low = i_rms ** 2 * (1 - d_min) * rds

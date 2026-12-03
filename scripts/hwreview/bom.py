@@ -446,6 +446,21 @@ _RKM_LARGE = re.compile(rf"^(\d+)([kKMGRr])(\d{{0,3}})({_UNIT})?$")
 _PLAIN = re.compile(rf"^(\d*\.?\d+)([{_PREFIXES}]?)({_UNIT})?$")
 #: A number in exponent notation with a signed exponent ("8.85352E+12", "1e-9").
 _EXPONENT = re.compile(r"^(\d*\.?\d+)[eE]([+-]\d{1,3})$")
+#: The same with the sign omitted ("1E3"). Safe only on a part class declared numeric: elsewhere
+#: a letter E between digits may be part of a name (round 12, point 2).
+_EXPONENT_UNSIGNED = re.compile(r"^(\d*\.?\d+)[eE](\d{1,3})$")
+#: A single letter that a resistor or capacitor value field may carry as a tolerance grade
+#: (EIA: F 1%, G 2%, J 5%, K 10%, M 20%, D 0.5%, C 0.25%, B 0.1%). Written apart after a
+#: value it is not distinguishable from a unit letter (F farad) without a field convention,
+#: so it makes the comparison indeterminate rather than a unit mismatch (round 12, point 3).
+_GRADE_LETTERS = "FGJKMDCB"
+_DETACHED_GRADE = re.compile(rf"\s[{_GRADE_LETTERS}]$")
+#: Text left after the nominal value that continues or restates a number: a short bare number
+#: ("5" in "10 R 5" when the join did not apply), a prefix with digits ("k5"), a fraction
+#: ("1/2"), or a second dimensioned value ("2Ohm"). Such text can change the nominal value, so
+#: the comparison is undecided until it is read (A-77). Four-digit groups ("1206") are left as
+#: text: package codes, not values.
+_CONTINUATION = re.compile(rf"^\d{{1,3}}$|^[{_PREFIXES}Rr]\d{{1,3}}$|^\d+/\d+$|^\d*\.?\d+[{_PREFIXES}]?(?:{_UNIT})$")
 #: A number with a prefix and no unit ("10k"), and a unit on its own ("V").
 _PREFIXED = re.compile(rf"\d*\.?\d+[{_PREFIXES}]")
 _BARE_UNIT = re.compile(rf"(?:{_UNIT})")
@@ -527,6 +542,10 @@ def _number(token: str, letter_point: bool = False) -> tuple[Decimal, str | None
         # "8.85352E+12": what a spreadsheet leaves of a long number. It is a number, and reading it
         # as one lets the damage show as a different value instead of an unread text.
         return Decimal(match.group(1)).scaleb(int(match.group(2))), None
+    match = _EXPONENT_UNSIGNED.match(token) if letter_point else None
+    if match:
+        # "1E3" on a part class declared numeric (round 12, point 2).
+        return Decimal(match.group(1)).scaleb(int(match.group(2))), None
     return None
 
 
@@ -557,13 +576,25 @@ def parse_value(raw: str | None, letter_point: bool = False) -> ParsedValue | No
     if raw is None or not raw.strip():
         return None
     text = re.sub(r"\s+", " ", raw.strip())
-    # '/' separates fields ("100n/50V") except inside a fractional power rating ("1/4W").
-    raw_tokens = [t for t in re.split(r"[\s,;]+|/(?!\d+[Ww]\b)", text) if t]
+    # '/' separates fields ("100n/50V", "1234/A") but not two numbers ("1/4W", "1/2"): a fraction is
+    # kept whole, so it is read as a power rating or left unread, never split into two values (A-77).
+    raw_tokens = [t for t in re.split(r"[\s,;]+|(?<!\d)/|/(?!\d)", text) if t]
     # A number followed by a unit written apart is one token, wherever it appears ("10 F", "50 V") (A-43).
     tokens: list[str] = []
     i = 0
     while i < len(raw_tokens):
         token = raw_tokens[i]
+        # The letter-as-decimal-point form written apart ("10 R 5", "4 k 7", "10 k5") is one value
+        # on a numeric part class; joined here it reads as 10.5 ohm, not as 10 with a stray "5" (A-77).
+        if letter_point and re.fullmatch(r"\d+", token) and i + 1 < len(raw_tokens):
+            following = raw_tokens[i + 1]
+            if (re.fullmatch(rf"[{_PREFIXES}Rr]", following) and i + 2 < len(raw_tokens)
+                    and re.fullmatch(r"\d{1,3}", raw_tokens[i + 2])):
+                token += following + raw_tokens[i + 2]
+                i += 2
+            elif re.fullmatch(rf"[{_PREFIXES}Rr]\d{{1,3}}", following):
+                token += following
+                i += 1
         # A number, then a prefix, then a unit, each possibly written apart ("10 m H", "10k V",
         # "10 F"), are one token. Each step is taken while it applies, so a unit left over after
         # the first join is not dropped as stray text (A-64, A-71).
@@ -664,7 +695,13 @@ def compare_values(a: str | None, b: str | None, labels: tuple[str, str] = ("fir
         # folded here: it can be the whole difference between milli and mega (A-71).
         if pa.number is None and pb.number is None:
             if pa.raw == pb.raw:
-                return ValueComparison(True, "", None, compared=("text",))
+                # The texts agree, which is evidence of consistency, but neither is a value this
+                # reader can place in the declared quantity, so the numeric comparison the rule
+                # exists for is not established (round 12, point 1).
+                return ValueComparison(None, f"the texts agree ({pa.raw!r}) but neither is read as a value"
+                                             + (f" in the declared quantity ({expected_unit})" if expected_unit else "")
+                                             + ", so the nominal value is not established; the textual agreement is "
+                                               "recorded as evidence only", "nominal")
             if pa.text == pb.text:
                 return ValueComparison(None, "the two texts differ only in case, which can change the magnitude "
                                              "(m is milli, M is mega), and neither is read as a number", "text")
@@ -681,10 +718,27 @@ def compare_values(a: str | None, b: str | None, labels: tuple[str, str] = ("fir
         return ValueComparison(None, "a unit is omitted and no quantity is declared for this part class in value_units",
                                "unit")
     if unit_a and unit_b and unit_a != unit_b:
+        if unit_required and expected_unit:
+            # A single letter written apart after the value ("10k F") may be a tolerance grade as
+            # well as a unit. Without a field convention the mismatch is not definite (round 12, point 3).
+            for parsed, label, unit in ((pa, labels[0], unit_a), (pb, labels[1], unit_b)):
+                if unit != expected_unit and _DETACHED_GRADE.search(parsed.raw):
+                    return ValueComparison(None, f"{label} ends in a single letter written apart ({parsed.raw[-1]!r}) that "
+                                                 f"may be a tolerance grade rather than a unit, so its unit is not "
+                                                 f"established against {expected_unit}", "unit")
         return ValueComparison(False, f"units differ ({unit_a} vs {unit_b})", "unit")
     if expected_unit and unit_a and unit_a != expected_unit:
         return ValueComparison(False, f"both sides state {unit_a}, which conflicts with the quantity declared for this "
                                       f"part class in value_units ({expected_unit})", "unit")
+    if unit_required:
+        # Text after the nominal value that continues or restates a number ("5" in "10 5", "k5",
+        # "1/2", "2Ohm") can change the value. Neither agreement nor a mismatch is claimed until it
+        # is read (A-77, round 12 point 4).
+        for parsed, label in ((pa, labels[0]), (pb, labels[1])):
+            continued = [t for t in parsed.unparsed if _CONTINUATION.fullmatch(t)]
+            if continued:
+                return ValueComparison(None, f"{label} has numeric text after its value that was not interpreted "
+                                             f"({' '.join(continued)!r}), which may change the nominal value", "nominal")
     if pa.bare is not None and pb.bare is not None:
         # Two numbers written without a prefix or unit are compared exactly. The tolerance below
         # exists for scaled values (4k7 against 4700); applied to all-digit part numbers it would

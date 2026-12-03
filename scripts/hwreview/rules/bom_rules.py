@@ -207,7 +207,7 @@ class _AttributeAgreement(Rule):
 
 class ValueAgreement(_AttributeAgreement):
     rule_id = "R-BOM-003"
-    version = "1.10.0"
+    version = "1.11.0"
     title = "Component value agrees between netlist and BOM"
     description = (
         "Nominal values are compared numerically when both parse (4k7 = 4.7 kOhm = 4700), unit-aware, with "
@@ -225,7 +225,13 @@ class ValueAgreement(_AttributeAgreement):
         "between the two sides is indeterminate. Each numeric part class has a declared quantity (value_units): "
         "an omitted unit is read as that one, and a unit of another dimension is a mismatch. On a numeric part a "
         "text that is not read as a number is compared with its case kept: texts that differ only in case, or a "
-        "side that is not read against a side that is, are indeterminate."
+        "side that is not read against a side that is, are indeterminate; identical texts that neither side reads as "
+        "a value are indeterminate too, with the textual agreement recorded as evidence. The letter-as-decimal-point "
+        "form written apart (10 R 5, 10 k5) is read as one value; a fraction (1/2) is one token, read as a power "
+        "rating or left unread; numeric text left after the value (a short bare number, k5, 1/2, 2Ohm) makes the "
+        "comparison indeterminate before any nominal comparison; an unsigned exponent (1E3) is read on a numeric "
+        "part class; a single letter written apart after the value that may be a tolerance grade (F, G, J, K, M, D, "
+        "C, B) is indeterminate rather than a unit mismatch."
     )
     severity = Severity.HIGH
     required_capabilities = frozenset({Capability.COMPONENT_VALUES})

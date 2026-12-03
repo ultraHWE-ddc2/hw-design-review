@@ -275,6 +275,8 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
                     cell.directions[pin] = match.group("direction").upper()
             elif kind == "libraryref":
                 if inside("instance", "viewref", "cellref") and instance is not None:
+                    if instance.library is not None:
+                        problem(line_no, f"{instance.designator} has more than one library reference; one is supported")
                     instance.library = match.group("bare").casefold()
                 elif inside("design", "cellref"):
                     design_library = match.group("bare").casefold()
@@ -335,11 +337,18 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
                 problem(line_no, "view outside a cell")
         elif kind == "viewref":
             if instance is not None and inside("instance"):
+                # One instance names one view of one cell. A second reference is not an
+                # alternative to choose from: every reference is validated, and a file that carries
+                # two is refused rather than read by whichever came last (A-78).
+                if instance.view is not None:
+                    problem(line_no, f"{instance.designator} has more than one view reference; one is supported")
                 instance.view = match.group("bare").casefold()
             else:
                 problem(line_no, "view reference outside a component instance")
         elif kind == "cellref":
             if inside("instance", "viewref") and instance is not None:
+                if instance.cell is not None:
+                    problem(line_no, f"{instance.designator} has more than one cell reference; one is supported")
                 instance.cell = match.group("bare").casefold()
             elif inside("design"):
                 if design_cell is not None:

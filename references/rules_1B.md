@@ -147,13 +147,28 @@ result, so the evidence of every finding quotes the parameter text it used.
   frequency is an estimate, the saturation and heat figures on record are
   typical values at 25 C, and the gate charge is on record without its
   conditions. A check that rests on any of these returns VERIFY where its
-  arithmetic would say OK, until the part records carry guaranteed figures
-  (`fsw_bounds_hz`, `i_sat_min_over_temperature_a`, `l_min_over_current_h`,
-  `t_delay_isns_max_s`, the gate voltage of the gate charge). A FINDING is
-  never softened this way. With the shipped records the OK verdicts left are
-  static or nominal: set point, mode strap, enable divider, pin voltages,
-  MOSFET voltage and capacitor voltage derating. The inductance check (L-1)
-  is labelled as nominal design guidance.
+  arithmetic would say OK, until the part records carry guaranteed figures.
+  A FINDING is never softened this way. With the shipped records the OK
+  verdicts left are static or nominal: set point, mode strap, enable divider,
+  pin voltages, MOSFET voltage and capacitor voltage derating. The inductance
+  check (L-1) is labelled as nominal design guidance.
+- **A bound is used in the arithmetic it governs, not only tested for
+  presence** (A-79 to A-81). The guaranteed fields and what each one does:
+  `fsw_bounds_hz` (min/typ/max) replaces the frequency estimate;
+  `l_min_over_current_h` sets the worst-case ripple, and through it the
+  full-load peak, the current-limit need (I-1), the RMS current (L-2, I-3)
+  and the delay overshoot (I-2, I-3), so none of those is OK without it;
+  `i_sat_min_over_temperature_a` is the saturation figure the peak is compared
+  with, and `i_rms_rated_a` (with `at_ambient_c` and `rise_c`) the figure the
+  RMS current is compared with: L-2 needs both, and a peak or RMS above either
+  is a FINDING; `t_delay_isns_max_s` bounds the comparator delay;
+  `ton_min_max_s` and `toff_min_max_s` are the maxima of the minimum on- and
+  off-times that D-1 compares with; and the gate charge's `at_vgs_v` must be
+  at or above the highest gate-drive voltage (the VCC regulator's maximum, or
+  the bias rail when VCCX is powered) for Q-2, because gate charge rises with
+  gate voltage and a figure taken below the drive is not an upper bound.
+  Tests assert that changing a bound's value or applicability changes the
+  verdict, not only that adding the field unlocks OK.
 - **Capacitor ripple is never called within limits** (A-62, A-68, A-74). The
   current in one capacitor of a parallel bank is not bounded by the total:
   between branches of opposite reactance a circulating current can exceed
