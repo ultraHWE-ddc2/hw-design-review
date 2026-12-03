@@ -1,0 +1,24 @@
+{
+  "schema": "hwreview.part/1",
+  "mpn": "EEHZK1E471P",
+  "manufacturer": "Panasonic",
+  "kind": "capacitor",
+  "datasheet": {
+    "title": "EEH-ZK series conductive polymer hybrid aluminium electrolytic capacitors",
+    "revision": "product page",
+    "url": "https://na.industrial.panasonic.com/products/capacitors/polymer-capacitors/series/89/model/180"
+  },
+  "extracted_by": "model (Claude), from the document named in each value's source",
+  "extracted_on": "2026-11-30",
+  "verified_by": null,
+  "note": "",
+  "values": {
+    "kind": "hybrid polymer aluminium",
+    "c_f": 0.00047,
+    "v_rated": 25.0,
+    "esr_ohm": 0.02,
+    "ripple_a_rms": 2.8,
+    "basis": "datasheet",
+    "source": "Panasonic product page: 2800 mA rms and 20 mohm maximum at 100 kHz"
+  }
+}

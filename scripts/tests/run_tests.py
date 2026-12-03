@@ -1,0 +1,3675 @@
+"""Regression tests for the hwreview 1A foundation.
+
+Run:  python -I scripts/tests/run_tests.py
+
+The fixture is a small, correct pilot board (LDO, MCU, I2C sensor, connector,
+pull-ups, a pair of 0-ohm option links). Every test copies it and either
+leaves it clean (negative control: nothing may be flagged) or seeds one known
+error (positive case: the named rule must flag the named subject). Files are
+written to a temporary directory and removed afterwards.
+
+Review round 3 (Astra A-26 to A-40) added the drive, missing-data, fitting,
+value, waiver, lifecycle, derivation, exploratory-run, content-identity,
+coverage, No ERC, naming, execution-failure and golden-fixture tests below.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import csv
+import io
+import json
+import re
+import sys
+import tempfile
+import unittest
+import zipfile
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+SKILL_ROOT = SCRIPTS.parent
+sys.path.insert(0, str(SCRIPTS))
+
+from hwreview import SCHEMA_DESIGN  # noqa: E402
+from hwreview.bom import BomError  # noqa: E402
+from hwreview.bom import (  # noqa: E402
+    compare_values,
+    expand_refdes,
+    footprints_match,
+    load_bom,
+    load_bom_csv,
+    parse_dnp,
+    parse_value,
+    values_match,
+)
+from hwreview.calc import buck  # noqa: E402
+from hwreview.capability import Capability  # noqa: E402
+from hwreview.cli import main as cli_main  # noqa: E402
+from hwreview.config import ConfigError, config_from_dict, load_config, validate_against_design  # noqa: E402
+from hwreview.coverage import CoverageError, CoverageRow, load_coverage, validate_coverage  # noqa: E402
+from hwreview.design import DesignSchemaError, design_from_dict  # noqa: E402
+from hwreview.engine import Label, RuleContractError, decide_label, evaluate_rule, resolve_fitting, run_rules  # noqa: E402
+from hwreview.evidence import EvidenceKind  # noqa: E402
+from hwreview.jsonio import loads as strict_loads  # noqa: E402
+from hwreview.findings import Disposition, Lifecycle, Register, RegisterError  # noqa: E402
+from hwreview.edif import EdifError, parse_altium_edif  # noqa: E402
+from hwreview.independent import ConnectivityReportError, load_connectivity, load_connectivity_csv  # noqa: E402
+from hwreview.manifest import (  # noqa: E402
+    BaselineError,
+    BaselineRecord,
+    ExportRecord,
+    InputFile,
+    build_manifest,
+    check_baseline,
+    code_sha256,
+    sha256_file,
+)
+from hwreview.outcomes import Outcome, Severity  # noqa: E402
+from hwreview.parsers.altium import (  # noqa: E402
+    AltiumParseError,
+    build_design,
+    derive,
+    load_pin_attributes,
+    merge_parameters,
+    parse_protel,
+    split_node,
+    verify_derivation,
+)
+from hwreview.rules import RULES, RULES_1A, RULES_1B, RULESET_ID, RULESET_RUN_ID, rule_by_id  # noqa: E402
+from hwreview.rules.base import ReviewInputs, Rule, RuleEvaluation, bom_file_evidence  # noqa: E402
+from hwreview.rules.naming import _digit_inserted_mid, normalize_net_leaf  # noqa: E402
+from hwreview.rules.ratings import VOLTAGE_PARAMETERS, parse_ohms, parse_volts, read_parameter  # noqa: E402
+
+# --------------------------------------------------------------------------- fixture
+
+ALL_CAPS = {c.value: {"present": True, "note": "fixture"} for c in Capability}
+
+
+def _pins(*spec):
+    out = []
+    for item in spec:
+        number, name, ptype = item[:3]
+        pin = {"number": number, "name": name, "type": ptype}
+        if len(item) > 3:
+            pin.update(item[3])
+        out.append(pin)
+    return out
+
+
+def passive2():
+    return _pins(("1", None, "passive"), ("2", None, "passive"))
+
+
+def pilot_design() -> dict:
+    comps = [
+        {"refdes": "J1", "value": "CONN_5", "footprint": "Conn_1x05", "sheet": "/",
+         "pins": _pins(*[(str(i), n, "passive") for i, n in enumerate(["VIN", "GND", "UART_RX", "USB_DP", "USB_DN"], 1)])},
+        {"refdes": "U1", "value": "LDO3V3", "footprint": "SOT-23-5", "sheet": "/pwr/",
+         "pins": _pins(("1", "VIN", "power_in"), ("2", "GND", "power_in"), ("3", "VOUT", "power_out"), ("4", "EN", "input"))},
+        {"refdes": "U2", "value": "MCU", "footprint": "QFN-32", "sheet": "/mcu/",
+         "pins": _pins(("1", "VDD", "power_in"), ("2", "VSS", "power_in"), ("3", "RESET_N", "input"),
+                       ("4", "SDA", "bidirectional"), ("5", "SCL", "bidirectional"), ("6", "UART_RX", "input"),
+                       ("7", "GPIO7", "bidirectional", {"no_connect": True}), ("8", "BOOT", "input"),
+                       ("9", "USB_DP", "bidirectional"), ("10", "USB_DN", "bidirectional"))},
+        {"refdes": "U3", "value": "SENSOR", "footprint": "DFN-6", "sheet": "/mcu/",
+         "pins": _pins(("1", "VDD", "power_in"), ("2", "GND", "power_in"), ("3", "SDA", "bidirectional"),
+                       ("4", "SCL", "input"), ("5", "ADDR", "input"))},
+    ]
+    for ref, val, sheet in (("R1", "10k", "/mcu/"), ("R2", "4k7", "/mcu/"), ("R3", "4k7", "/mcu/"), ("R4", "10k", "/mcu/"),
+                            ("R5", "0R", "/pwr/"), ("R6", "0R", "/pwr/")):
+        comps.append({"refdes": ref, "value": val, "footprint": "Resistor_SMD:R_0402", "sheet": sheet, "pins": passive2()})
+    for ref, val, fp, sheet in (("C1", "10uF", "C_0805", "/pwr/"), ("C2", "10uF", "C_0805", "/pwr/"),
+                                ("C3", "100nF", "C_0402", "/mcu/"), ("C4", "100nF", "C_0402", "/mcu/")):
+        comps.append({"refdes": ref, "value": val, "footprint": fp, "sheet": sheet, "pins": passive2()})
+    comps.append({"refdes": "FID1", "footprint": "Fiducial_1mm", "sheet": "/", "pins": []})
+    comps.append({"refdes": "MH1", "footprint": "MountingHole_3.2mm", "sheet": "/", "pins": _pins(("1", None, "passive"))})
+    for c in comps:
+        c["dnp"] = c["refdes"] == "R5"
+
+    def n(*labels):
+        return [{"refdes": lab.split(".")[0], "pin": lab.split(".")[1]} for lab in labels]
+
+    nets = [
+        {"name": "VIN", "kind": "power", "nodes": n("J1.1", "U1.1", "C1.1", "R6.1")},
+        {"name": "GND", "kind": "ground", "nodes": n("J1.2", "U1.2", "U2.2", "U3.2", "U3.5", "C1.2", "C2.2", "C3.2", "C4.2", "R4.2")},
+        {"name": "+3V3", "kind": "power", "nodes": n("U1.3", "U2.1", "U3.1", "C2.1", "C3.1", "C4.1", "R1.1", "R2.1", "R3.1", "R5.1")},
+        {"name": "/pwr/EN", "sheet": "/pwr/", "kind": "signal", "nodes": n("U1.4", "R5.2", "R6.2")},
+        {"name": "RESET_N", "kind": "signal", "nodes": n("U2.3", "R1.2")},
+        {"name": "I2C_SDA", "kind": "signal", "nodes": n("U2.4", "U3.3", "R2.2")},
+        {"name": "I2C_SCL", "kind": "signal", "nodes": n("U2.5", "U3.4", "R3.2")},
+        {"name": "UART_RX", "kind": "signal", "nodes": n("U2.6", "J1.3")},
+        {"name": "/mcu/BOOT", "sheet": "/mcu/", "kind": "signal", "nodes": n("U2.8", "R4.1")},
+        {"name": "USB_DP", "kind": "signal", "nodes": n("J1.4", "U2.9")},
+        {"name": "USB_DN", "kind": "signal", "nodes": n("J1.5", "U2.10")},
+    ]
+    return {
+        "schema": SCHEMA_DESIGN,
+        "design": {"name": "PILOT-1", "revision": "B", "source_tool": "fixture", "source_format": "hand-written"},
+        "capabilities": copy.deepcopy(ALL_CAPS),
+        "components": comps,
+        "nets": nets,
+        "ports": [
+            {"name": "3V3_IN", "sheet": "/mcu/", "net": "+3V3", "kind": "hierarchical"},
+            {"name": "VIN", "sheet": "/pwr/", "net": "VIN", "kind": "hierarchical"},
+        ],
+        "net_ties": [],
+    }
+
+
+BOM_HEADER = ["Designator", "Quantity", "Value", "Footprint", "Manufacturer", "MPN", "DNP"]
+
+
+def pilot_bom_rows() -> list[list[str]]:
+    return [
+        ["J1", "1", "CONN_5", "Conn_1x05", "Molex", "MOLEX-5", ""],
+        ["U1", "1", "LDO3V3", "SOT-23-5", "TI", "TLV1117", ""],
+        ["U2", "1", "MCU", "QFN-32", "Microchip", "MCU-32", ""],
+        ["U3", "1", "SENSOR", "DFN-6", "Bosch", "SENS-6", ""],
+        ["R1, R4", "2", "10k", "R_0402", "Yageo", "RC0402-10K", ""],
+        ["R2,R3", "2", "4.7k", "R_0402", "Yageo", "RC0402-4K7", ""],
+        ["R5", "1", "0R", "R_0402", "Yageo", "RC0402-0R", "DNP"],
+        ["R6", "1", "0R", "R_0402", "Yageo", "RC0402-0R", ""],
+        ["C1-C2", "2", "10uF", "C_0805", "Murata", "GRM-10U", ""],
+        ["C3 C4", "2", "100nF", "C_0402", "Murata", "GRM-100N", ""],
+    ]
+
+
+PILOT_CONFIG = {
+    "option_groups": [{"name": "EN_SOURCE", "members": ["R5", "R6"], "rule": "exactly_one"}],
+    "supply_nets": [
+        {"net": "VIN", "external": True, "reason": "input supply through J1"},
+        {"net": "GND", "external": True, "reason": "system ground through J1"},
+        {"net": "+3V3", "sources": ["U1"], "reason": "LDO U1 output"},
+    ],
+    "declared_sources": [{"kind": "pin", "refdes": "J1", "pin": "3", "reason": "UART RX driven by the host"}],
+}
+ALTIUM_CONFIG = {**PILOT_CONFIG, "schematic_dnp_authority": "variants_only",
+                 "schematic_dnp_authority_approved_by": "A. Engineer"}
+
+
+def connectivity_rows(design: dict) -> list[list[str]]:
+    rows = [[node["refdes"], node["pin"], net["name"]] for net in design["nets"] for node in net["nodes"]]
+    rows.append(["MH1", "1", "unconnected-(MH1-Pad1)"])  # must be ignored
+    return rows
+
+
+class Workspace:
+    """Writes fixture files to a temporary directory."""
+
+    def __init__(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def close(self):
+        self._tmp.cleanup()
+
+    def write_csv(self, name: str, header: list[str], rows: list[list[str]], encoding="utf-8", delimiter=",") -> Path:
+        path = self.root / name
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter=delimiter, lineterminator="\n")
+        writer.writerow(header)
+        writer.writerows(rows)
+        path.write_text(buf.getvalue(), encoding=encoding)
+        return path
+
+    def write_json(self, name: str, data) -> Path:
+        path = self.root / name
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        return path
+
+
+def build_inputs(ws: Workspace, design: dict | None = None, bom_rows=None, config: dict | None = None,
+                 report_rows="auto", tag: str = "") -> ReviewInputs:
+    design = design if design is not None else pilot_design()
+    config_obj = config_from_dict(PILOT_CONFIG if config is None else config)
+    bom_path = ws.write_csv(f"bom{tag}.csv", BOM_HEADER, pilot_bom_rows() if bom_rows is None else bom_rows)
+    bom = load_bom_csv(bom_path, "BASE", config_obj.bom_columns, config_obj.dnp_in_value)
+    report = None
+    if report_rows is not None:
+        rows = connectivity_rows(design) if report_rows == "auto" else report_rows
+        rpath = ws.write_csv(f"conn{tag}.csv", ["RefDes", "Pin", "Net"], rows)
+        report = load_connectivity_csv(rpath, config_obj.report_ignore_net_regex)
+    return ReviewInputs(design_from_dict(design), (bom,), report, config_obj)
+
+
+def run_one(rule_id: str, inputs: ReviewInputs):
+    return evaluate_rule(rule_by_id(rule_id), inputs)
+
+
+def failed_subjects(run) -> set[str]:
+    return {r.subject for r in run.failures}
+
+
+def indeterminate_subjects(run) -> set[str]:
+    return {r.subject for r in run.indeterminates}
+
+
+def move_node(design: dict, label: str, to_net: str, kind: str = "signal") -> None:
+    ref, pin = label.split(".")
+    for net in design["nets"]:
+        net["nodes"] = [nd for nd in net["nodes"] if not (nd["refdes"] == ref and nd["pin"] == pin)]
+    target = next((n for n in design["nets"] if n["name"] == to_net), None)
+    if target is None:
+        target = {"name": to_net, "kind": kind, "nodes": []}
+        design["nets"].append(target)
+    target["nodes"].append({"refdes": ref, "pin": pin})
+
+
+def component(design: dict, refdes: str) -> dict:
+    return next(c for c in design["components"] if c["refdes"] == refdes)
+
+
+def add_part(design: dict, refdes: str, pins: list[dict], value="X", footprint="FP") -> None:
+    design["components"].append({"refdes": refdes, "value": value, "footprint": footprint, "sheet": "/mcu/",
+                                 "dnp": False, "pins": pins})
+
+
+def add_net(design: dict, name: str, *labels: str) -> None:
+    design["nets"].append({"name": name, "kind": "signal",
+                           "nodes": [{"refdes": lab.split(".")[0], "pin": lab.split(".")[1]} for lab in labels]})
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.ws = Workspace()
+
+    def tearDown(self):
+        self.ws.close()
+
+
+# --------------------------------------------------------------------------- clean fixture (negative control)
+
+
+class CleanPilot(Base):
+    def test_every_rule_passes_on_the_clean_pilot(self):
+        runs = run_rules(build_inputs(self.ws), RULES_1A)
+        problems = {r.rule_id: (r.outcome.value, r.reason, [x.message for x in r.results]) for r in runs
+                    if r.outcome is not Outcome.PASS}
+        self.assertEqual(problems, {})
+
+    def test_label_is_passed_with_a_traced_baseline(self):
+        runs = run_rules(build_inputs(self.ws), RULES_1A)
+        reg = Register("PILOT-1")
+        reg.apply_runs(runs, "r1", "t1")
+        self.assertEqual(decide_label(runs, reg, baseline_traced=True).label, Label.PASSED)
+        self.assertEqual(decide_label(runs, reg, baseline_traced=False).label, Label.INCOMPLETE)
+
+    def test_frozen_rule_list_is_exact(self):
+        expected = [
+            ("R-VAL-001", "1.2.0"), ("R-CONN-001", "1.0.0"), ("R-CONN-002", "1.9.0"), ("R-CONN-003", "1.1.0"),
+            ("R-NAME-001", "1.2.0"), ("R-PORT-001", "1.1.0"), ("R-BOM-001", "1.2.0"), ("R-BOM-002", "1.0.0"),
+            ("R-BOM-003", "1.10.0"), ("R-BOM-004", "1.2.0"), ("R-BOM-005", "1.2.0"), ("R-BOM-006", "1.0.0"),
+            ("R-VAR-001", "1.4.0"), ("R-VAR-002", "1.10.0"), ("R-VAR-003", "1.4.0"),
+        ]
+        self.assertEqual([(r.rule_id, r.version) for r in RULES_1A], expected)
+        self.assertEqual(RULESET_ID, "1A-2026-11-30-r8")
+
+
+# --------------------------------------------------------------------------- seeded errors (positive cases)
+
+
+class SeededErrors(Base):
+    def test_split_reset_label_gives_two_single_pin_nets(self):
+        d = pilot_design()
+        move_node(d, "R1.2", "RST_N")
+        run = run_one("R-CONN-001", build_inputs(self.ws, d))
+        self.assertEqual(failed_subjects(run), {"net:RESET_N", "net:RST_N"})
+
+    def test_digit_inserted_net_name_is_low(self):
+        d = pilot_design()
+        move_node(d, "U3.3", "I2C1_SDA")
+        run = run_one("R-NAME-001", build_inputs(self.ws, d))
+        self.assertEqual(failed_subjects(run), {"netpair:I2C1_SDA <> I2C_SDA"})
+        self.assertEqual(run.failures[0].severity, Severity.LOW)
+
+    def test_rail_spelled_two_ways_is_high(self):
+        d = pilot_design()
+        move_node(d, "U3.1", "+3.3V", kind="power")
+        move_node(d, "C4.1", "+3.3V")
+        run = run_one("R-NAME-001", build_inputs(self.ws, d))
+        self.assertEqual(failed_subjects(run), {"netpair:+3.3V <> +3V3"})
+        self.assertEqual(run.failures[0].severity, Severity.HIGH)
+
+    def test_sole_pull_up_marked_dnp(self):
+        rows = [r for r in pilot_bom_rows() if r[0] != "R1, R4"]
+        rows += [["R1", "1", "10k", "R_0402", "Yageo", "RC0402-10K", "DNP"], ["R4", "1", "10k", "R_0402", "Yageo", "RC0402-10K", ""]]
+        inputs = build_inputs(self.ws, bom_rows=rows)
+        self.assertEqual(failed_subjects(run_one("R-VAR-001", inputs)), {"variant:BASE:net:RESET_N"})
+        self.assertEqual(failed_subjects(run_one("R-VAR-002", inputs)), {"variant:BASE:net:RESET_N"})
+        self.assertEqual(failed_subjects(run_one("R-BOM-005", inputs)), {"variant:BASE:refdes:R1"})
+
+    def test_both_option_links_fitted(self):
+        rows = pilot_bom_rows()
+        rows[6][6] = ""  # R5 fitted as well as R6
+        inputs = build_inputs(self.ws, bom_rows=rows)
+        self.assertEqual(failed_subjects(run_one("R-VAR-003", inputs)), {"variant:BASE:group:EN_SOURCE"})
+        self.assertEqual(failed_subjects(run_one("R-BOM-005", inputs)), {"variant:BASE:refdes:R5"})
+
+    def test_bom_value_copied_from_wrong_row(self):
+        rows = pilot_bom_rows()
+        rows[5][2] = "1k"
+        run = run_one("R-BOM-003", build_inputs(self.ws, bom_rows=rows))
+        self.assertEqual(failed_subjects(run), {"variant:BASE:refdes:R2", "variant:BASE:refdes:R3"})
+
+    def test_quantity_does_not_match_designators(self):
+        rows = pilot_bom_rows()
+        rows[9][1] = "3"
+        run = run_one("R-BOM-002", build_inputs(self.ws, bom_rows=rows))
+        self.assertEqual(failed_subjects(run), {"variant:BASE:bomline:C3"})
+
+    def test_bom_line_for_a_part_not_in_the_netlist(self):
+        rows = pilot_bom_rows() + [["C5", "1", "1uF", "C_0402", "Murata", "GRM-1U", ""]]
+        run = run_one("R-BOM-001", build_inputs(self.ws, bom_rows=rows))
+        self.assertEqual(failed_subjects(run), {"variant:BASE:refdes:C5"})
+
+    def test_netlist_part_missing_from_bom_and_duplicate_designator(self):
+        rows = [r for r in pilot_bom_rows() if r[0] != "U3"] + [["R6", "1", "0R", "R_0402", "Yageo", "RC0402-0R", ""]]
+        run = run_one("R-BOM-001", build_inputs(self.ws, bom_rows=rows))
+        self.assertEqual(failed_subjects(run), {"variant:BASE:refdes:U3", "variant:BASE:refdes:R6"})
+
+    def test_generic_passive_without_mpn(self):
+        rows = pilot_bom_rows()
+        rows[8][5] = ""
+        run = run_one("R-BOM-006", build_inputs(self.ws, bom_rows=rows))
+        self.assertEqual(failed_subjects(run), {"variant:BASE:bomline:C1"})
+        self.assertEqual(run.failures[0].severity, Severity.MEDIUM)
+
+    def test_unconnected_pin_without_marker(self):
+        d = pilot_design()
+        component(d, "U2")["pins"].append({"number": "11", "name": "PA0", "type": "bidirectional"})
+        run = run_one("R-CONN-003", build_inputs(self.ws, d))
+        self.assertEqual(failed_subjects(run), {"pin:U2.11"})
+
+    def test_input_with_no_source(self):
+        d = pilot_design()
+        component(d, "U2")["pins"].append({"number": "11", "name": "INT_IN", "type": "input"})
+        component(d, "U3")["pins"].append({"number": "6", "name": "INT_EN", "type": "input"})
+        add_net(d, "INT", "U2.11", "U3.6")
+        run = run_one("R-CONN-002", build_inputs(self.ws, d))
+        self.assertEqual(failed_subjects(run), {"net:INT"})
+
+    def test_footprint_mismatch(self):
+        rows = pilot_bom_rows()
+        rows[9][3] = "C_0603"
+        run = run_one("R-BOM-004", build_inputs(self.ws, bom_rows=rows))
+        self.assertEqual(failed_subjects(run), {"variant:BASE:refdes:C3", "variant:BASE:refdes:C4"})
+
+    def test_one_sided_port(self):
+        d = pilot_design()
+        d["ports"].append({"name": "EN_EXT", "sheet": "/pwr/", "net": "/pwr/EN", "kind": "hierarchical"})
+        run = run_one("R-PORT-001", build_inputs(self.ws, d))
+        self.assertEqual(failed_subjects(run), {"port:/pwr/EN_EXT"})
+
+
+# --------------------------------------------------------------------------- drive analysis (A-26, A-28)
+
+
+class DriveAnalysis(Base):
+    def _floating(self, extra_pins: dict[str, list[dict]] | None = None, *labels: str):
+        d = pilot_design()
+        component(d, "U2")["pins"].append({"number": "11", "type": "input"})
+        component(d, "U3")["pins"].append({"number": "6", "type": "input"})
+        for ref, pins in (extra_pins or {}).items():
+            add_part(d, ref, pins)
+        add_net(d, "SIG", "U2.11", "U3.6", *labels)
+        return d
+
+    def test_resistor_with_both_ends_on_the_net_is_not_a_source(self):
+        d = self._floating({"R9": passive2()}, "R9.1", "R9.2")
+        self.assertEqual(failed_subjects(run_one("R-CONN-002", build_inputs(self.ws, d))), {"net:SIG"})
+
+    def test_inputs_joined_through_a_resistor_are_both_undriven(self):
+        d = pilot_design()
+        component(d, "U2")["pins"].append({"number": "11", "type": "input"})
+        component(d, "U3")["pins"].append({"number": "6", "type": "input"})
+        add_part(d, "R9", passive2())
+        add_net(d, "A", "U2.11", "R9.1")
+        add_net(d, "B", "U3.6", "R9.2")
+        self.assertEqual(failed_subjects(run_one("R-CONN-002", build_inputs(self.ws, d))), {"net:A", "net:B"})
+
+    def test_resistor_chain_to_a_rail_resolves(self):
+        d = pilot_design()
+        component(d, "U2")["pins"].append({"number": "11", "type": "input"})
+        add_part(d, "R9", passive2())
+        add_part(d, "R10", passive2())
+        add_net(d, "A", "U2.11", "R9.1")
+        add_net(d, "MID", "R9.2", "R10.1")
+        move_node(d, "R10.2", "+3V3", kind="power")
+        run = run_one("R-CONN-002", build_inputs(self.ws, d))
+        self.assertEqual(run.outcome, Outcome.PASS)
+
+    def test_undeclared_connector_is_indeterminate(self):
+        cfg = {**PILOT_CONFIG, "declared_sources": []}
+        run = run_one("R-CONN-002", build_inputs(self.ws, config=cfg))
+        self.assertEqual(indeterminate_subjects(run), {"net:UART_RX"})
+        self.assertEqual(run.outcome, Outcome.INDETERMINATE)
+
+    def test_supply_load_is_not_a_source(self):
+        d = self._floating({"U9": _pins(("1", "VDD", "power_in"))}, "U9.1")
+        run = run_one("R-CONN-002", build_inputs(self.ws, d))
+        self.assertEqual(indeterminate_subjects(run), {"net:SIG"})
+
+    def test_undeclared_rail_makes_strap_inputs_indeterminate(self):
+        d = pilot_design()
+        for net in d["nets"]:
+            net.pop("kind", None)  # e.g. a netlist that does not mark power nets
+        cfg = {**PILOT_CONFIG, "supply_nets": []}
+        run = run_one("R-CONN-002", build_inputs(self.ws, d, config=cfg))
+        self.assertIn("net:GND", indeterminate_subjects(run))  # U3.5 ADDR strap to GND
+
+    def test_open_collector_needs_a_pull(self):
+        d = self._floating({"U9": _pins(("1", "INT", "open_collector"))}, "U9.1")
+        run = run_one("R-CONN-002", build_inputs(self.ws, d))
+        self.assertEqual(indeterminate_subjects(run), {"net:SIG"})
+        d = self._floating({"U9": _pins(("1", "INT", "open_collector")), "R9": passive2()}, "U9.1", "R9.1")
+        move_node(d, "R9.2", "+3V3")
+        self.assertEqual(run_one("R-CONN-002", build_inputs(self.ws, d, tag="b")).outcome, Outcome.PASS)
+
+    def test_bidirectional_pin_alone_is_conditional_until_declared(self):
+        d = self._floating({"U9": _pins(("1", "GPIO", "bidirectional"))}, "U9.1")
+        self.assertEqual(indeterminate_subjects(run_one("R-CONN-002", build_inputs(self.ws, d))), {"net:SIG"})
+        cfg = {**PILOT_CONFIG, "declared_sources": PILOT_CONFIG["declared_sources"]
+               + [{"kind": "pin", "refdes": "U9", "pin": "1", "reason": "push-pull output after boot; reset state reviewed"}]}
+        self.assertEqual(run_one("R-CONN-002", build_inputs(self.ws, d, config=cfg, tag="b")).outcome, Outcome.PASS)
+
+    def test_declared_net_with_a_dot_in_its_name(self):
+        d = pilot_design()
+        component(d, "U2")["pins"].append({"number": "11", "type": "input"})
+        component(d, "U3")["pins"].append({"number": "6", "type": "input"})
+        add_net(d, "EXT.SIG", "U2.11", "U3.6")
+        cfg = {**PILOT_CONFIG, "declared_sources": PILOT_CONFIG["declared_sources"]
+               + [{"kind": "net", "net": "EXT.SIG", "reason": "driven by the mating harness"}]}
+        self.assertEqual(run_one("R-CONN-002", build_inputs(self.ws, d, config=cfg)).outcome, Outcome.PASS)
+
+    def test_declarations_must_name_things_in_the_design(self):
+        from hwreview.config import validate_against_design
+        cfg = config_from_dict({**PILOT_CONFIG,
+                                "supply_nets": [{"net": "+5V", "sources": ["U8"], "reason": "x"},
+                                                {"net": "VIN", "external": True, "variants": ["NOPE_V"], "reason": "x"},
+                                                {"net": "+3V3", "sources": ["MH1"], "supplied_from": ["VBAT"],
+                                                 "reason": "typo for U1"}],
+                                "declared_sources": [{"kind": "pin", "refdes": "J9", "pin": "1", "reason": "x"},
+                                                     {"kind": "net", "net": "NOPE", "reason": "x", "depends_on": ["U7"]}],
+                                "net_name_allowlist": [{"nets": ["VIN", "GHOST"], "reason": "x", "approved_by": "E"}]})
+        design = design_from_dict(pilot_design())
+        problems = "\n".join(validate_against_design(cfg, design, ["BASE"]))
+        for expected in ("'+5V'", "source U8", "'NOPE_V'", "J9.1", "'NOPE'", "depends on U7",
+                         "source MH1, which has no pin on +3V3", "supplied from 'VBAT'", "'GHOST'"):
+            self.assertIn(expected, problems)
+        self.assertEqual(validate_against_design(config_from_dict(PILOT_CONFIG), design, ["BASE"]), [])
+        with self.assertRaises(ConfigError) as ctx:
+            config_from_dict({"net_name_allowlist": [["VIN", "VBUS"]]})  # no reason, no approver
+        self.assertIn("needs a reason and an approver", str(ctx.exception))
+        with self.assertRaises(ConfigError):
+            config_from_dict({"declared_sources": [{"kind": "pin", "refdes": "J1", "pin": "3"}]})  # no reason
+        with self.assertRaises(ConfigError) as ctx:
+            config_from_dict({"supply_nets": ["VIN"]})  # a bare name does not say how the rail is powered
+        self.assertIn("how the rail is powered", str(ctx.exception))
+
+    def test_rail_is_unavailable_when_its_regulator_input_rail_is(self):
+        cfg = {**PILOT_CONFIG, "supply_nets": [{"net": "VIN", "external": True, "variants": ["ALT"], "reason": "x"},
+                                               *PILOT_CONFIG["supply_nets"][1:]]}
+        run = run_one("R-VAR-002", build_inputs(self.ws, config=cfg))
+        result = next(r for r in run.results if r.subject == "variant:BASE:net:RESET_N")  # 3V3 -> R1 -> RESET_N
+        self.assertEqual(result.outcome, Outcome.INDETERMINATE)
+        self.assertIn("input rail(s) VIN", result.message)
+        # An explicit, empty supplied_from says the source needs no other rail.
+        cfg["supply_nets"][2] = {"net": "+3V3", "sources": ["U1"], "supplied_from": [], "reason": "self-powered"}
+        run = run_one("R-VAR-002", build_inputs(self.ws, config=cfg, tag="b"))
+        self.assertTrue(run.subject_passed("variant:BASE:net:RESET_N"))
+
+    def _bead_chain(self, u1_cell: str):
+        """+3V3 (from U1) -> FB1 -> +3V3_A -> R9 -> SIG (an input)."""
+        d = pilot_design()
+        add_part(d, "FB1", passive2())
+        add_part(d, "R9", passive2())
+        component(d, "U2")["pins"].append({"number": "11", "type": "input"})
+        move_node(d, "FB1.1", "+3V3")
+        move_node(d, "FB1.2", "+3V3_A")
+        move_node(d, "R9.1", "+3V3_A")
+        add_net(d, "SIG", "U2.11", "R9.2")
+        rows = pilot_bom_rows() + [["FB1", "1", "X", "FP", "Y", "P", ""], ["R9", "1", "X", "FP", "Y", "P", ""]]
+        rows[1][6] = u1_cell
+        cfg = {**PILOT_CONFIG, "supply_nets": [*PILOT_CONFIG["supply_nets"],
+                                               {"net": "+3V3_A", "sources": ["FB1"], "reason": "filtered by FB1"}]}
+        return run_one("R-VAR-002", build_inputs(self.ws, d, rows, config=cfg, tag=u1_cell or "ok"))
+
+    def test_rail_availability_chains_through_a_bead(self):
+        self.assertTrue(self._bead_chain("").subject_passed("variant:BASE:net:SIG"))
+        self.assertIn("variant:BASE:net:SIG", indeterminate_subjects(self._bead_chain("DNP")))
+        unknown = next(r for r in self._bead_chain("maybe").results if r.subject == "variant:BASE:net:SIG")
+        self.assertEqual(unknown.context["depends_on"], ["U1"])  # two rails upstream
+
+    def _vin_undeclared(self, plus3v3: dict):
+        """VIN is neither a declared rail nor exported as a power net; U1's VIN pin is still power_in."""
+        d = pilot_design()
+        next(n for n in d["nets"] if n["name"] == "VIN")["kind"] = "signal"
+        cfg = {**PILOT_CONFIG, "supply_nets": [PILOT_CONFIG["supply_nets"][1], plus3v3]}
+        return d, cfg
+
+    def test_supply_pin_on_an_undeclared_net_is_an_unknown_requirement(self):
+        d, cfg = self._vin_undeclared({"net": "+3V3", "sources": ["U1"], "reason": "LDO U1 output"})
+        inputs = build_inputs(self.ws, d, config=cfg)
+        result = next(r for r in run_one("R-CONN-002", inputs).results if r.subject == "net:RESET_N")
+        self.assertEqual(result.outcome, Outcome.INDETERMINATE)
+        self.assertIn("supply pin U1.1 is on VIN, which is not a declared supply net", result.message)
+        variant = run_one("R-VAR-002", inputs)  # no source in any variant: left to R-CONN-002, never passed
+        self.assertFalse(variant.subject_passed("variant:BASE:net:RESET_N"))
+        self.assertIn("variant:BASE:net:RESET_N", variant.skipped)
+        # Positive control: the engineer states what the source needs.
+        d, cfg = self._vin_undeclared({"net": "+3V3", "sources": ["U1"], "supplied_from": ["GND"],
+                                       "reason": "LDO U1; input confirmed separately"})
+        run = run_one("R-VAR-002", build_inputs(self.ws, d, config=cfg, tag="ok"))
+        self.assertTrue(run.subject_passed("variant:BASE:net:RESET_N"))
+
+    def test_source_with_no_identifiable_input_or_an_unconnected_supply_pin(self):
+        d = pilot_design()
+        add_part(d, "BT1", _pins(("1", "+", "passive")))
+        add_part(d, "R9", passive2())
+        component(d, "U2")["pins"].append({"number": "11", "type": "input"})
+        move_node(d, "BT1.1", "VBAT")
+        move_node(d, "R9.1", "VBAT")
+        add_net(d, "SIG", "U2.11", "R9.2")
+        rows = pilot_bom_rows() + [["BT1", "1", "X", "FP", "Y", "P", ""], ["R9", "1", "X", "FP", "Y", "P", ""]]
+        rail = {"net": "VBAT", "sources": ["BT1"], "reason": "coin cell"}
+        cfg = {**PILOT_CONFIG, "supply_nets": [*PILOT_CONFIG["supply_nets"], rail]}
+        run = run_one("R-CONN-002", build_inputs(self.ws, d, rows, config=cfg))
+        result = next(r for r in run.results if r.subject == "net:SIG")
+        self.assertEqual(result.outcome, Outcome.INDETERMINATE)
+        self.assertIn("no input rail identified for BT1", result.message)
+        cfg["supply_nets"][-1] = {**rail, "supplied_from": []}  # a cell needs no other rail
+        self.assertTrue(run_one("R-VAR-002", build_inputs(self.ws, d, rows, config=cfg, tag="b"))
+                        .subject_passed("variant:BASE:net:SIG"))
+        # An unconnected supply pin on a regulator is unknown, not "needs nothing".
+        d = pilot_design()
+        component(d, "U1")["pins"].append({"number": "5", "name": "VBIAS", "type": "power_in"})
+        run = run_one("R-CONN-002", build_inputs(self.ws, d, tag="c"))
+        result = next(r for r in run.results if r.subject == "net:RESET_N")
+        self.assertEqual(result.outcome, Outcome.INDETERMINATE)
+        self.assertIn("supply pin U1.5 is unconnected", result.message)
+
+    def test_declared_pin_dependency_is_not_bypassed_by_its_pin_type(self):
+        d = pilot_design()
+        component(d, "J1")["pins"][2]["type"] = "output"
+        cfg = {**PILOT_CONFIG, "declared_sources": [{"kind": "pin", "refdes": "J1", "pin": "3", "reason": "host TX",
+                                                      "depends_on": ["U1"]}]}
+        rows = pilot_bom_rows()
+        rows[1][6] = "DNP"  # U1 not fitted
+        run = run_one("R-VAR-002", build_inputs(self.ws, d, rows, config=cfg))
+        result = next(r for r in run.results if r.subject == "variant:BASE:net:UART_RX")
+        self.assertEqual(result.outcome, Outcome.INDETERMINATE)
+        self.assertIn("J1.3 declared source depends on U1", result.message)
+        # Positive control: a genuinely independent, powered output on the same net still drives it.
+        add_part(d, "U9", _pins(("1", "TX", "output"), ("2", "VDD", "power_in"), ("3", "GND", "power_in")))
+        move_node(d, "U9.1", "UART_RX")
+        move_node(d, "U9.2", "VIN")
+        move_node(d, "U9.3", "GND")
+        rows.append(["U9", "1", "X", "FP", "Y", "P", ""])
+        run = run_one("R-VAR-002", build_inputs(self.ws, d, rows, config=cfg, tag="b"))
+        self.assertTrue(run.subject_passed("variant:BASE:net:UART_RX"))
+
+    def test_retired_key_gives_the_migration_pointer(self):
+        with self.assertRaises(ConfigError) as ctx:
+            config_from_dict({"external_sources": ["J1.3"]})
+        self.assertEqual(str(ctx.exception),
+                         'external_sources was replaced by declared_sources: tagged entries with a reason, for '
+                         'example {"kind": "pin", "refdes": "J1", "pin": "3", "reason": "UART RX from host"}')
+
+    def test_ambiguous_power_regulator_dnp_or_unknown_is_not_a_pass(self):
+        for cell in ("DNP", "maybe"):
+            d = pilot_design()
+            component(d, "U1")["pins"][2]["type"] = "power"  # as Altium exports VOUT
+            rows = pilot_bom_rows()
+            rows[1][6] = cell
+            run = run_one("R-VAR-002", build_inputs(self.ws, d, rows, tag=cell))
+            self.assertIn("variant:BASE:net:RESET_N", indeterminate_subjects(run), cell)  # 3V3 -> R1 -> RESET_N
+            self.assertFalse(run.subject_passed("variant:BASE:net:RESET_N"), cell)
+
+    def test_declared_alternative_rail_source_keeps_the_rail(self):
+        d = pilot_design()
+        component(d, "U1")["pins"][2]["type"] = "power"
+        add_part(d, "U9", _pins(("1", "VOUT", "power"), ("2", "VIN", "power"), ("3", "GND", "power")))
+        move_node(d, "U9.1", "+3V3")
+        move_node(d, "U9.2", "VIN")
+        move_node(d, "U9.3", "GND")
+        rows = pilot_bom_rows() + [["U9", "1", "X", "FP", "Y", "P", ""]]
+        rows[1][6] = "DNP"
+        cfg = {**PILOT_CONFIG, "supply_nets": [*PILOT_CONFIG["supply_nets"][:2],
+                                               {"net": "+3V3", "sources": ["U1", "U9"], "reason": "LDO U1 or U9"}]}
+        run = run_one("R-VAR-002", build_inputs(self.ws, d, rows, config=cfg))
+        self.assertTrue(run.subject_passed("variant:BASE:net:RESET_N"))
+
+    def test_exported_power_net_with_no_declared_supply_is_never_assumed(self):
+        d = pilot_design()
+        component(d, "U1")["pins"][2]["type"] = "power"
+        cfg = {**PILOT_CONFIG, "supply_nets": PILOT_CONFIG["supply_nets"][:2]}  # +3V3 not declared
+        inputs = build_inputs(self.ws, d, config=cfg)
+        result = next(r for r in run_one("R-CONN-002", inputs).results if r.subject == "net:RESET_N")
+        self.assertEqual(result.outcome, Outcome.INDETERMINATE)  # exported as a power net is not "powered"
+        self.assertIn("how +3V3 is powered is not declared", result.message)
+        self.assertFalse(run_one("R-VAR-002", inputs).subject_passed("variant:BASE:net:RESET_N"))
+
+    def test_passive_pin_that_may_be_a_supply_input_makes_inference_incomplete(self):
+        d, cfg = self._vin_undeclared({"net": "+3V3", "sources": ["U1"], "reason": "LDO U1 output"})
+        component(d, "U1")["pins"][0]["type"] = "passive"  # VIN pin typed passive; ground is still recognised
+        inputs = build_inputs(self.ws, d, config=cfg)
+        result = next(r for r in run_one("R-CONN-002", inputs).results if r.subject == "net:RESET_N")
+        self.assertEqual(result.outcome, Outcome.INDETERMINATE)
+        self.assertIn("passive pin U1.1 is on VIN", result.message)
+        self.assertFalse(run_one("R-VAR-002", inputs).subject_passed("variant:BASE:net:RESET_N"))
+        # Positive control 1: complete requirements stated explicitly.
+        d, cfg = self._vin_undeclared({"net": "+3V3", "sources": ["U1"], "supplied_from": ["GND"],
+                                       "reason": "LDO U1; input confirmed separately"})
+        component(d, "U1")["pins"][0]["type"] = "passive"
+        self.assertTrue(run_one("R-VAR-002", build_inputs(self.ws, d, config=cfg, tag="b"))
+                        .subject_passed("variant:BASE:net:RESET_N"))
+        # Positive control 2: the passive pin sits on a declared rail, so it is an identified input.
+        d = pilot_design()
+        component(d, "U1")["pins"][0]["type"] = "passive"
+        self.assertTrue(run_one("R-VAR-002", build_inputs(self.ws, d, tag="c")).subject_passed("variant:BASE:net:RESET_N"))
+
+    def test_regulator_with_a_passive_feedback_pin_needs_stated_requirements(self):
+        d = pilot_design()
+        component(d, "U1")["pins"].append({"number": "5", "name": "FB", "type": "passive"})
+        add_net(d, "FB", "U1.5")
+        result = next(r for r in run_one("R-CONN-002", build_inputs(self.ws, d)).results if r.subject == "net:RESET_N")
+        self.assertIn("passive pin U1.5 is on FB", result.message)
+        cfg = {**PILOT_CONFIG, "supply_nets": [*PILOT_CONFIG["supply_nets"][:2],
+                                               {"net": "+3V3", "sources": ["U1"], "supplied_from": ["VIN", "GND"],
+                                                "reason": "LDO U1; FB is a feedback pin"}]}
+        self.assertEqual(run_one("R-CONN-002", build_inputs(self.ws, d, config=cfg, tag="b")).outcome, Outcome.PASS)
+
+    def test_lapsed_net_declaration_needs_a_separately_declared_source(self):
+        d = pilot_design()
+        component(d, "J1")["pins"][2]["type"] = "output"
+        net_decl = {"kind": "net", "net": "UART_RX", "reason": "driven while U1 runs", "depends_on": ["U1"]}
+        rows = pilot_bom_rows()
+        rows[1][6] = "DNP"  # U1 not fitted
+        run = run_one("R-VAR-002", build_inputs(self.ws, d, rows, config={**PILOT_CONFIG, "declared_sources": [net_decl]}))
+        result = next(r for r in run.results if r.subject == "variant:BASE:net:UART_RX")
+        self.assertEqual(result.outcome, Outcome.INDETERMINATE)  # the same J1.3 output must not bring it back
+        self.assertIn("only a separately declared pin source", result.message)
+        # Negative control: another powered output on the net is not, by itself, proof of independence.
+        add_part(d, "U9", _pins(("1", "TX", "output"), ("2", "VDD", "power_in"), ("3", "GND", "power_in")))
+        move_node(d, "U9.1", "UART_RX")
+        move_node(d, "U9.2", "VIN")
+        move_node(d, "U9.3", "GND")
+        rows.append(["U9", "1", "X", "FP", "Y", "P", ""])
+        run = run_one("R-VAR-002", build_inputs(self.ws, d, rows, config={**PILOT_CONFIG, "declared_sources": [net_decl]},
+                                                tag="b"))
+        self.assertIn("variant:BASE:net:UART_RX", indeterminate_subjects(run))
+        # Positive control: the engineer declares that pin as an independent source.
+        pin_decl = {"kind": "pin", "refdes": "U9", "pin": "1", "reason": "debug UART, always driven"}
+        cfg = {**PILOT_CONFIG, "declared_sources": [net_decl, pin_decl]}
+        run = run_one("R-VAR-002", build_inputs(self.ws, d, rows, config=cfg, tag="c"))
+        self.assertTrue(run.subject_passed("variant:BASE:net:UART_RX"))
+
+    def _buffer(self, u1_cell: str, supply_net: str = "+3V3"):
+        """U9, a buffer powered from ``supply_net``, drives an input on U3."""
+        d = pilot_design()
+        add_part(d, "U9", _pins(("1", "VDD", "power_in"), ("2", "GND", "power_in"), ("3", "Y", "output")))
+        component(d, "U3")["pins"].append({"number": "6", "name": "EN", "type": "input"})
+        move_node(d, "U9.1", supply_net)
+        move_node(d, "U9.2", "GND")
+        add_net(d, "BUF_OUT", "U9.3", "U3.6")
+        rows = pilot_bom_rows() + [["U9", "1", "X", "FP", "Y", "P", ""]]
+        rows[1][6] = u1_cell
+        return d, rows
+
+    def test_output_pin_drives_only_while_its_part_is_powered(self):
+        subject = "variant:BASE:net:BUF_OUT"
+        d, rows = self._buffer("")
+        self.assertTrue(run_one("R-VAR-002", build_inputs(self.ws, d, rows)).subject_passed(subject))
+        d, rows = self._buffer("DNP")  # the regulator feeding the buffer is not fitted
+        result = next(r for r in run_one("R-VAR-002", build_inputs(self.ws, d, rows, tag="b")).results if r.subject == subject)
+        self.assertEqual(result.outcome, Outcome.INDETERMINATE)
+        self.assertIn("its supply +3V3 is not available", result.message)
+        d, rows = self._buffer("maybe")  # unknown fitting two steps upstream is named
+        result = next(r for r in run_one("R-VAR-002", build_inputs(self.ws, d, rows, tag="c")).results if r.subject == subject)
+        self.assertEqual(result.context["depends_on"], ["U1"])
+        d, rows = self._buffer("", supply_net="VAUX")  # supply pin on a net nobody declared
+        result = next(r for r in run_one("R-CONN-002", build_inputs(self.ws, d, rows, tag="d")).results
+                      if r.subject == "net:BUF_OUT")
+        self.assertIn("supply pin U9.1 is on VAUX, which is not a declared supply net", result.message)
+
+    def test_driver_with_no_listed_supply_pin_is_not_established(self):
+        d = pilot_design()
+        add_part(d, "U9", _pins(("1", "Y", "output")))  # no supply pin in the export (hidden, or typed passive)
+        component(d, "U3")["pins"].append({"number": "6", "name": "EN", "type": "input"})
+        add_net(d, "OSC", "U9.1", "U3.6")
+        result = next(r for r in run_one("R-CONN-002", build_inputs(self.ws, d)).results if r.subject == "net:OSC")
+        self.assertEqual(result.outcome, Outcome.INDETERMINATE)
+        self.assertIn("no supply pin is listed for U9", result.message)
+        cfg = {**PILOT_CONFIG, "declared_sources": PILOT_CONFIG["declared_sources"]
+               + [{"kind": "pin", "refdes": "U9", "pin": "1", "reason": "oscillator, powered from +3V3",
+                   "depends_on": ["U1"]}]}
+        self.assertEqual(run_one("R-CONN-002", build_inputs(self.ws, d, config=cfg, tag="b")).outcome, Outcome.PASS)
+
+    def test_external_supply_limited_to_other_variants(self):
+        cfg = {**PILOT_CONFIG, "supply_nets": [{"net": "VIN", "external": True, "variants": ["ALT"], "reason": "x"},
+                                               *PILOT_CONFIG["supply_nets"][1:]]}
+        run = run_one("R-VAR-002", build_inputs(self.ws, config=cfg))
+        self.assertIn("variant:BASE:net:/pwr/EN", indeterminate_subjects(run))  # R6 pulls EN to VIN; R5 is DNP
+
+    def test_declared_net_keeps_its_fitting_dependency(self):
+        d = pilot_design()
+        component(d, "U2")["pins"].append({"number": "11", "type": "input"})
+        component(d, "U3")["pins"].append({"number": "6", "type": "input"})
+        add_net(d, "EXT.SIG", "U2.11", "U3.6")
+        cfg = {**PILOT_CONFIG, "declared_sources": PILOT_CONFIG["declared_sources"]
+               + [{"kind": "net", "net": "EXT.SIG", "reason": "driven by buffer U3", "depends_on": ["U3"]}]}
+        rows = pilot_bom_rows()
+        rows[3][6] = "DNP"
+        run = run_one("R-VAR-002", build_inputs(self.ws, d, rows, config=cfg))
+        self.assertIn("variant:BASE:net:EXT.SIG", indeterminate_subjects(run))
+
+    def test_declared_supply_loses_standing_when_its_regulator_is_dnp(self):
+        rows = pilot_bom_rows()
+        rows[1][6] = "DNP"  # U1, the +3V3 regulator, not fitted in this variant
+        run = run_one("R-VAR-002", build_inputs(self.ws, bom_rows=rows))
+        self.assertIn("variant:BASE:net:RESET_N", indeterminate_subjects(run))  # pulled to +3V3 through R1
+
+    def _chain(self, r1_cell: str, extra_pullup: bool = False):
+        d = pilot_design()
+        add_part(d, "R9", passive2())
+        move_node(d, "R1.2", "MID")
+        move_node(d, "R9.1", "MID")
+        move_node(d, "R9.2", "RESET_N")
+        rows = [r for r in pilot_bom_rows() if r[0] != "R1, R4"]
+        rows += [["R1", "1", "10k", "R_0402", "Y", "P", r1_cell], ["R4", "1", "10k", "R_0402", "Y", "P", ""],
+                 ["R9", "1", "X", "FP", "Y", "P", ""]]
+        if extra_pullup:
+            add_part(d, "R10", passive2())
+            move_node(d, "R10.1", "+3V3")
+            move_node(d, "R10.2", "RESET_N")
+            rows.append(["R10", "1", "X", "FP", "Y", "P", ""])
+        return d, rows
+
+    def test_unknown_fitting_upstream_makes_the_input_indeterminate(self):
+        d, rows = self._chain("maybe")  # 3V3 -> R1 (unknown) -> MID -> R9 -> RESET_N
+        run = run_one("R-VAR-002", build_inputs(self.ws, d, rows))
+        self.assertIn("variant:BASE:net:RESET_N", indeterminate_subjects(run))
+        self.assertFalse(run.subject_passed("variant:BASE:net:RESET_N"))
+        result = next(r for r in run.results if r.subject == "variant:BASE:net:RESET_N")
+        self.assertEqual(result.context["depends_on"], ["R1"])
+
+    def test_independent_confirmed_path_still_passes(self):
+        d, rows = self._chain("maybe", extra_pullup=True)  # R10 pulls RESET_N to 3V3 directly
+        run = run_one("R-VAR-002", build_inputs(self.ws, d, rows))
+        self.assertTrue(run.subject_passed("variant:BASE:net:RESET_N"))
+
+    def test_declared_capability_must_be_backed_by_data(self):
+        d = pilot_design()
+        component(d, "U2")["pins"][2].pop("type")
+        with self.assertRaises(DesignSchemaError) as ctx:
+            design_from_dict(d)
+        self.assertIn("pin_electrical_types is declared present but these pins have no type: U2.3", str(ctx.exception))
+
+
+# --------------------------------------------------------------------------- missing data, fitting, values (A-27, A-29, A-35)
+
+
+class MissingData(Base):
+    def test_value_missing_on_both_sides_is_indeterminate(self):
+        d = pilot_design()
+        component(d, "R2").pop("value")
+        component(d, "R3").pop("value")
+        rows = pilot_bom_rows()
+        rows[5][2] = ""
+        run = run_one("R-BOM-003", build_inputs(self.ws, d, rows))
+        self.assertEqual(indeterminate_subjects(run), {"variant:BASE:refdes:R2", "variant:BASE:refdes:R3"})
+        self.assertFalse(run.subject_passed("variant:BASE:refdes:R2"))
+
+    def test_declared_no_value_prefix_is_skipped_not_passed(self):
+        d = pilot_design()
+        component(d, "J1").pop("value")
+        rows = pilot_bom_rows()
+        rows[0][2] = ""
+        run = run_one("R-BOM-003", build_inputs(self.ws, d, rows, config={**PILOT_CONFIG, "no_value_prefixes": ["J"]}))
+        self.assertEqual(run.outcome, Outcome.PASS)
+        self.assertFalse(run.subject_passed("variant:BASE:refdes:J1"))
+
+    def test_mismatch_then_both_values_missing_keeps_the_finding_open(self):
+        rows = pilot_bom_rows()
+        rows[5][2] = "1k"
+        reg = Register("PILOT-1")
+        reg.apply_runs(run_rules(build_inputs(self.ws, bom_rows=rows), RULES_1A), "r1", "t1")
+        d = pilot_design()
+        component(d, "R2").pop("value")
+        component(d, "R3").pop("value")
+        rows[5][2] = ""
+        reg.apply_runs(run_rules(build_inputs(self.ws, d, rows, tag="2"), RULES_1A), "r2", "t2")
+        bom3 = [f for f in reg.findings.values() if f.rule_id == "R-BOM-003"]
+        self.assertTrue(bom3 and all(f.is_open for f in bom3))
+
+    def test_truncated_row_leaves_fitting_unknown(self):
+        rows = pilot_bom_rows()
+        rows[7] = rows[7][:-1]  # R6 row loses its DNP cell
+        inputs = build_inputs(self.ws, bom_rows=rows)
+        bom = inputs.boms[0]
+        self.assertIsNone(bom.dnp_state()["R6"])
+        self.assertTrue(any("missing cells are unknown" in msg for _, msg in bom.issues))
+        self.assertEqual(indeterminate_subjects(run_one("R-VAR-003", inputs)), {"variant:BASE:group:EN_SOURCE"})
+
+    def test_conflicting_fitting_columns_and_duplicate_lines(self):
+        path = self.ws.write_csv("both.csv", ["Designator", "DNP", "Fitted"], [["R5", "DNP", "Yes"], ["R6", "", "Yes"]])
+        bom = load_bom_csv(path, "BASE")
+        self.assertEqual(bom.dnp_state(), {"R5": None, "R6": False})
+        self.assertTrue(any("disagree" in msg for _, msg in bom.issues))
+        path = self.ws.write_csv("dup.csv", ["Designator", "DNP"], [["R5", "DNP"], ["R5", ""]])
+        self.assertIsNone(load_bom_csv(path, "BASE").dnp_state()["R5"])
+
+    def test_value_rule_reads_letter_point_notation_only_on_passives(self):
+        d = pilot_design()
+        component(d, "U3")["value"] = "4N25"   # an optocoupler part name on an IC
+        component(d, "C3")["value"] = "4n7"    # 4.7 nF on a capacitor
+        component(d, "C4")["value"] = "4n7"
+        rows = pilot_bom_rows()
+        rows[3][2] = "4.25nF"                  # U3: a numeric value that "4N25" must not match
+        rows[9][2] = "4.7nF"                   # C3, C4: the same value written with a decimal point
+        run = run_one("R-BOM-003", build_inputs(self.ws, d, rows))
+        self.assertEqual(failed_subjects(run), {"variant:BASE:refdes:U3"})
+        self.assertTrue(run.subject_passed("variant:BASE:refdes:C3"))
+        self.assertTrue(run.subject_passed("variant:BASE:refdes:R2"))  # 4k7 against 4.7k in the fixture
+        rows[3][2] = "4N25"
+        self.assertTrue(run_one("R-BOM-003", build_inputs(self.ws, d, rows, tag="b")).subject_passed("variant:BASE:refdes:U3"))
+
+    def test_duplicate_designator_makes_attribute_rules_indeterminate(self):
+        rows = pilot_bom_rows() + [["R6", "1", "10k", "R_0402", "Yageo", "RC0402-10K", ""]]
+        run = run_one("R-BOM-003", build_inputs(self.ws, bom_rows=rows))
+        self.assertIn("variant:BASE:refdes:R6", indeterminate_subjects(run))
+
+
+class Values(unittest.TestCase):
+    def test_equivalent_forms(self):
+        for a, b in (("4k7", "4.7k"), ("4.7 kΩ", "4700"), ("100nF", "0.1uF"), ("2R2", "2.2"), ("0R", "0"),
+                     ("100nF 50V X7R", "100n"), ("100n/50V", "100nF 50V"), ("1nF C0G", "1n NP0"),
+                     ("10k 1/4W", "10k 0.25W"), ("10 kΩ", "10k")):
+            self.assertTrue(values_match(a, b, letter_point=True), (a, b))
+
+    def test_differences(self):
+        for a, b in (("10 F", "10 H"), ("10uF", "10uH"), ("1N4148", "1N4007"), ("100nF 50V X7R", "100nF 16V"),
+                     ("10k 1%", "10k 5%"), ("1nF C0G", "1nF X7R"), ("10k", "1k"), ("100nF 50 V", "100nF 16 V")):
+            self.assertFalse(values_match(a, b), (a, b))
+        self.assertIn("voltage", compare_values("100nF 50V", "100nF 16V").reason)
+        self.assertIsNone(values_match(None, "10k"))
+
+    def test_capital_prefixes_lowercase_units_and_part_numbers(self):
+        for a, b in (("100NF", "0.1uF"), ("10UF", "10uF"), ("22PF", "22p"), ("10uf", "10UF"), ("100nF 50v", "100n 50V"),
+                     ("10k 1/4w", "10k 0.25W"), ("4k99", "4.99k"), ("10MHZ", "10MHz")):
+            self.assertTrue(values_match(a, b, letter_point=True), (a, b))
+        for name in ("1N4148", "1n4148", "2N7002", "1N914"):
+            self.assertIsNone(parse_value(name, letter_point=True).number, name)  # part names, not 1.4148 nF
+        self.assertFalse(values_match("1N4148", "1N4007"))
+        self.assertFalse(values_match("10m", "10M"))  # milli and mega differ only by case
+
+    def test_part_name_never_matches_a_numeric_value(self):
+        # Without knowing the part is a passive, a letter between digits is a name, not a decimal point.
+        self.assertFalse(values_match("4N25", "4.25nF"))
+        self.assertEqual(compare_values("4N25", "4.25nF").compared, ())
+        self.assertTrue(values_match("4N25", "4N25"))
+        self.assertFalse(values_match("4N25", "4N35"))
+        self.assertFalse(values_match("4k7", "4.7k"))  # same rule: needs the passive context
+        # With the context, the notation is a number.
+        self.assertTrue(values_match("4n7", "4.7nF", letter_point=True))
+        self.assertTrue(values_match("4k7", "4.7k", letter_point=True))
+        # Plain forms never needed the context.
+        for a, b in (("100nF", "0.1uF"), ("10k", "10000"), ("3.3V", "3.3 V")):
+            self.assertTrue(values_match(a, b), (a, b))
+
+    def test_ambiguous_and_one_sided_attributes_are_never_silent(self):
+        ambiguous = compare_values("100nF 50V 16V", "100nF 50V", ("netlist", "BOM"))
+        self.assertIsNone(ambiguous.match)
+        self.assertIn("netlist states more than one voltage", ambiguous.reason)
+        one_sided = compare_values("100nF", "100nF 50V AEC-Q200", ("netlist", "BOM"))
+        self.assertTrue(one_sided.match)
+        self.assertEqual(one_sided.uncompared_aspects, ("voltage", "text"))
+        self.assertIn("voltage (stated in BOM only)", one_sided.reason)
+        self.assertIn("'AEC-Q200'", one_sided.reason)
+
+
+# --------------------------------------------------------------------------- findings lifecycle and waivers (A-16, A-30, A-32)
+
+
+class Lifecycle_(Base):
+    def _runs(self, design=None, bom_rows=None, tag="", report_rows="auto", config=None):
+        return run_rules(build_inputs(self.ws, design, bom_rows, config, report_rows, tag=tag), RULES_1A)
+
+    def test_fix_closes_only_when_the_same_check_passes_on_the_subject(self):
+        bad = pilot_design()
+        move_node(bad, "R1.2", "RST_N")
+        reg = Register("PILOT-1")
+        update = reg.apply_runs(self._runs(bad), "r1", "t1")
+        conn = {f.subject: f for f in reg.findings.values() if f.rule_id == "R-CONN-001"}
+        self.assertEqual(set(conn), {"net:RESET_N", "net:RST_N"})
+        self.assertEqual(len(update.opened), len(reg.findings))
+
+        runs = self._runs(tag="2")  # corrected design
+        reg.apply_runs(runs, "r2", "t2")
+        self.assertEqual(conn["net:RESET_N"].lifecycle, Lifecycle.VERIFIED_CLOSED)
+        self.assertTrue(conn["net:RST_N"].is_open)  # subject vanished: not verified
+        self.assertIn("did not examine", conn["net:RST_N"].not_reverified)
+        self.assertEqual(decide_label(runs, reg, True).label, Label.FAILED)
+
+        reg.close_by_determination(conn["net:RST_N"].finding_id, "A. Engineer", "label merged into RESET_N", "t3", "ECO-1")
+        self.assertEqual(decide_label(runs, reg, True).label, Label.PASSED)
+
+    def test_finding_stays_open_when_its_rule_cannot_run(self):
+        bad = pilot_design()
+        component(bad, "U2")["pins"].append({"number": "11", "type": "input"})
+        component(bad, "U3")["pins"].append({"number": "6", "type": "input"})
+        add_net(bad, "INT", "U2.11", "U3.6")
+        reg = Register("PILOT-1")
+        reg.apply_runs(self._runs(bad), "r1", "t1")
+        (f,) = [f for f in reg.findings.values() if f.rule_id == "R-CONN-002"]
+        bad["capabilities"]["pin_electrical_types"]["present"] = False
+        reg.apply_runs(self._runs(bad, tag="2"), "r2", "t2")
+        self.assertTrue(f.is_open)
+        self.assertIn("unsupported", f.not_reverified)
+
+    def test_waiver_survives_identical_rerun_and_dies_when_facts_change(self):
+        rows = pilot_bom_rows()
+        rows[1][4] = ""  # U1: MPN without manufacturer (LOW)
+        reg = Register("PILOT-1")
+        runs = self._runs(bom_rows=rows)
+        reg.apply_runs(runs, "r1", "t1")
+        (f,) = reg.findings.values()
+        with self.assertRaises(RegisterError):
+            reg.decide(f.finding_id, Disposition.ACCEPT, "A. Engineer", "", "t2")  # rationale required
+        reg.decide(f.finding_id, Disposition.ACCEPT, "A. Engineer", "single-source TI part", "t2", "email 2026-11-20")
+        runs = self._runs(bom_rows=rows, tag="2")
+        reg.apply_runs(runs, "r2", "t3")
+        self.assertTrue(f.is_waived)
+        self.assertEqual(f.decision.reference, "email 2026-11-20")
+        self.assertEqual(decide_label(runs, reg, True).label, Label.PASSED_WITH_ACCEPTED)
+
+        rows[1][5] = "TLV1117-ALT"
+        runs = self._runs(bom_rows=rows, tag="3")
+        update = reg.apply_runs(runs, "r3", "t4")
+        self.assertEqual(update.waivers_invalidated, [f.finding_id])
+        self.assertEqual(f.lifecycle, Lifecycle.REOPENED)
+        self.assertEqual(decide_label(runs, reg, True).label, Label.FAILED)
+
+    def test_naming_waiver_dies_when_net_membership_changes(self):
+        d = pilot_design()
+        move_node(d, "U3.1", "+3.3V", kind="power")
+        reg = Register("PILOT-1")
+        reg.apply_runs(self._runs(d), "r1", "t1")
+        (f,) = [f for f in reg.findings.values() if f.rule_id == "R-NAME-001"]
+        reg.decide(f.finding_id, Disposition.FALSE_POSITIVE, "A. Engineer", "separate sensor rail", "t2")
+        move_node(d, "C4.1", "+3.3V")  # another pin moves onto the suspect rail
+        update = reg.apply_runs(self._runs(d, tag="2"), "r2", "t3")
+        self.assertIn(f.finding_id, update.waivers_invalidated)
+
+    def test_waiver_dies_when_the_rule_configuration_changes(self):
+        d = pilot_design()
+        move_node(d, "U3.1", "+3.3V", kind="power")
+        reg = Register("PILOT-1")
+        reg.apply_runs(self._runs(d), "r1", "t1")
+        (f,) = [f for f in reg.findings.values() if f.rule_id == "R-NAME-001"]
+        reg.decide(f.finding_id, Disposition.ACCEPT, "A. Engineer", "kept apart on purpose", "t2")
+        cfg = {**PILOT_CONFIG, "net_name_allowlist": [{"nets": ["VIN", "GND"], "reason": "unrelated pair",
+                                                       "approved_by": "A. Engineer"}]}
+        update = reg.apply_runs(self._runs(d, tag="2", config=cfg), "r2", "t3")
+        self.assertIn(f.finding_id, update.waivers_invalidated)
+
+    def test_allow_list_entry_exempts_but_never_closes(self):
+        d = pilot_design()
+        move_node(d, "U3.1", "+3.3V", kind="power")
+        allow = {**PILOT_CONFIG, "net_name_allowlist": [{"nets": ["+3.3V", "+3V3"], "reason": "separate sensor rail",
+                                                         "approved_by": "A. Engineer"}]}
+        reg = Register("PILOT-1")
+        reg.apply_runs(self._runs(d), "r1", "t1")
+        (f,) = [f for f in reg.findings.values() if f.rule_id == "R-NAME-001"]
+        runs = self._runs(d, tag="2", config=allow)
+        update = reg.apply_runs(runs, "r2", "t2")
+        name_run = next(r for r in runs if r.rule_id == "R-NAME-001")
+        self.assertTrue(f.is_open)
+        self.assertNotIn(f.finding_id, update.closed)
+        self.assertIn("exempted by net_name_allowlist", f.not_reverified)
+        self.assertEqual([n.subject for n in name_run.exemptions], ["netpair:+3.3V <> +3V3"])
+        self.assertIn("approved by A. Engineer", name_run.exemptions[0].message)
+        self.assertFalse(name_run.subject_passed("netpair:+3.3V <> +3V3"))
+        # On a first run the exemption raises no finding, but it is still listed.
+        fresh = Register("PILOT-1")
+        fresh.apply_runs(runs, "r1", "t1")
+        self.assertFalse([x for x in fresh.findings.values() if x.rule_id == "R-NAME-001"])
+        self.assertEqual(name_run.outcome, Outcome.PASS)
+
+    def test_variant_finding_stays_open_when_the_net_goes_undriven_everywhere(self):
+        rows = [r for r in pilot_bom_rows() if r[0] != "R1, R4"]
+        rows += [["R1", "1", "10k", "R_0402", "Y", "P", "DNP"], ["R4", "1", "10k", "R_0402", "Y", "P", ""]]
+        reg = Register("PILOT-1")
+        reg.apply_runs(self._runs(bom_rows=rows), "r1", "t1")
+        (f,) = [f for f in reg.findings.values() if f.rule_id == "R-VAR-002"]
+        d = pilot_design()  # the pull-up is deleted from the schematic instead of being fitted
+        d["components"] = [c for c in d["components"] if c["refdes"] != "R1"]
+        for net in d["nets"]:
+            net["nodes"] = [n for n in net["nodes"] if n["refdes"] != "R1"]
+        runs = self._runs(d, [r for r in rows if r[0] != "R1"], tag="2")
+        update = reg.apply_runs(runs, "r2", "t2")
+        self.assertTrue(f.is_open)
+        self.assertNotIn(f.finding_id, update.closed)
+        self.assertIn("judged by R-CONN-002", f.not_reverified)
+        self.assertEqual(failed_subjects(next(r for r in runs if r.rule_id == "R-CONN-002")), {"net:RESET_N"})
+
+    def test_waivers_survive_an_unrelated_bom_row_and_a_moved_file(self):
+        rows = [r for r in pilot_bom_rows() if r[0] != "U3"]  # U3 missing from the BOM (cites the BOM file)
+        rows[1][4] = ""                                       # U1 has no manufacturer (cites a BOM row)
+        reg = Register("PILOT-1")
+        reg.apply_runs(self._runs(bom_rows=rows), "r1", "t1")
+        waived = [f for f in reg.findings.values() if f.rule_id in ("R-BOM-001", "R-BOM-006")]
+        self.assertEqual(len(waived), 2)
+        for f in waived:
+            reg.decide(f.finding_id, Disposition.ACCEPT, "A. Engineer", "known", "t2")
+        d = pilot_design()  # a new, correct capacitor goes in as the first BOM row; the file also moves
+        add_part(d, "C9", passive2(), value="1uF", footprint="C_0402")
+        move_node(d, "C9.1", "+3V3")
+        move_node(d, "C9.2", "GND")
+        moved = [["C9", "1", "1uF", "C_0402", "Murata", "GRM-1U", ""]] + rows
+        update = reg.apply_runs(self._runs(d, moved, tag="_moved"), "r2", "t3")
+        self.assertEqual(update.waivers_invalidated, [])
+        self.assertTrue(all(f.is_waived for f in waived))
+
+    def test_dropping_a_disagreeing_report_pin_does_not_close_the_net_finding(self):
+        d = pilot_design()
+        rows = [r if r[:2] != ["U3", "3"] else ["U3", "3", "SDA_X"] for r in connectivity_rows(d)]
+        reg = Register("PILOT-1")
+        reg.apply_runs(self._runs(d, report_rows=rows), "r1", "t1")
+        (merge,) = [f for f in reg.findings.values() if f.subject == "net:I2C_SDA"]
+        rows = [r for r in rows if r[:2] != ["U3", "3"]]
+        update = reg.apply_runs(self._runs(d, report_rows=rows, tag="2"), "r2", "t2")
+        self.assertTrue(merge.is_open)
+        self.assertNotIn(merge.finding_id, update.closed)
+        self.assertTrue(any(f.subject == "pin:U3.3" for f in reg.findings.values()))
+
+    def test_one_sided_value_pass_is_visible_and_does_not_close_a_voltage_finding(self):
+        d = pilot_design()
+        component(d, "C3")["value"] = "100nF 50V"
+        component(d, "C4")["value"] = "100nF 50V"
+        rows = pilot_bom_rows()
+        rows[9][2] = "100nF 16V"
+        reg = Register("PILOT-1")
+        reg.apply_runs(self._runs(d, rows), "r1", "t1")
+        (f,) = [f for f in reg.findings.values() if f.subject == "variant:BASE:refdes:C3"]
+        self.assertEqual(f.obligations, ["voltage"])
+        rows[9][2] = "100nF"  # the BOM drops the voltage instead of fixing it
+        runs = self._runs(d, rows, tag="2")
+        update = reg.apply_runs(runs, "r2", "t2")
+        bom3 = next(r for r in runs if r.rule_id == "R-BOM-003")
+        self.assertEqual(bom3.uncompared("variant:BASE:refdes:C3"), {"voltage"})
+        self.assertTrue(f.is_open)
+        self.assertNotIn(f.finding_id, update.closed)
+        self.assertIn("did not compare voltage", f.not_reverified)
+        rows[9][2] = "100nF 50V"  # now actually fixed
+        reg.apply_runs(self._runs(d, rows, tag="3"), "r3", "t3")
+        self.assertEqual(f.lifecycle, Lifecycle.VERIFIED_CLOSED)
+
+    def _c3(self, reg, netlist_value: str, bom_value: str, tag: str):
+        d = pilot_design()
+        component(d, "C3")["value"] = netlist_value
+        component(d, "C4")["value"] = netlist_value
+        rows = pilot_bom_rows()
+        rows[9][2] = bom_value
+        reg.apply_runs(self._runs(d, rows, tag=tag), tag, tag)
+        return next(f for f in reg.findings.values() if f.subject == "variant:BASE:refdes:C3")
+
+    def test_both_sides_dropping_the_voltage_does_not_close_the_finding(self):
+        reg = Register("PILOT-1")
+        f = self._c3(reg, "100nF 50V", "100nF 16V", "a")
+        self._c3(reg, "100nF", "100nF", "b")
+        self.assertTrue(f.is_open)
+        self.assertIn("did not compare voltage", f.not_reverified)
+
+    def test_a_later_mismatch_does_not_replace_the_voltage_obligation(self):
+        reg = Register("PILOT-1")
+        f = self._c3(reg, "100nF 50V", "100nF 16V", "a")
+        self._c3(reg, "100nF 50V", "200nF", "b")
+        self.assertEqual(f.obligations, ["voltage", "nominal"])
+        self._c3(reg, "100nF 50V", "100nF", "c")  # nominal fixed, voltage now on one side only
+        self.assertTrue(f.is_open)
+        self.assertIn("did not compare voltage", f.not_reverified)
+        self._c3(reg, "100nF 50V", "100nF 50V", "d")  # positive control: everything matches
+        self.assertEqual(f.lifecycle, Lifecycle.VERIFIED_CLOSED)
+
+    def test_obligations_survive_a_register_round_trip(self):
+        reg = Register("PILOT-1")
+        f = self._c3(reg, "100nF 50V", "100nF 16V", "a")
+        self._c3(reg, "100nF 50V", "200nF", "b")
+        path = self.ws.root / "obligations.json"
+        reg.save(path)
+        again = Register.load(path, "PILOT-1")
+        self.assertEqual(again.get(f.finding_id).obligations, ["voltage", "nominal"])
+
+    def test_conflicting_duplicate_report_row_keeps_both_nets_open(self):
+        base = pilot_design()
+        wrong = [r if r[:2] != ["U3", "3"] else ["U3", "3", "I2C_SCL"] for r in connectivity_rows(base)]
+        for order, tag in ((lambda w: [["U3", "3", "I2C_SDA"]] + w, "a"), (lambda w: w + [["U3", "3", "I2C_SDA"]], "b")):
+            reg = Register("PILOT-1")
+            reg.apply_runs(self._runs(base, report_rows=wrong, tag=f"{tag}1"), "r1", "t1")
+            (scl,) = [f for f in reg.findings.values() if f.subject == "reportnet:I2C_SCL"]
+            runs = self._runs(base, report_rows=order(wrong), tag=f"{tag}2")
+            update = reg.apply_runs(runs, "r2", "t2")
+            val = next(r for r in runs if r.rule_id == "R-VAL-001")
+            self.assertTrue(scl.is_open, tag)
+            self.assertNotIn(scl.finding_id, update.closed)
+            self.assertTrue({"reportnet:I2C_SCL", "reportnet:I2C_SDA", "pin:U3.3"} <= indeterminate_subjects(val), tag)
+
+    def test_register_round_trip_and_design_guard(self):
+        bad = pilot_design()
+        move_node(bad, "R1.2", "RST_N")
+        reg = Register("PILOT-1")
+        reg.apply_runs(self._runs(bad), "r1", "t1")
+        path = self.ws.root / "findings.json"
+        reg.save(path)
+        again = Register.load(path, "PILOT-1")
+        self.assertEqual({k: v.to_dict() for k, v in again.findings.items()}, {k: v.to_dict() for k, v in reg.findings.items()})
+        with self.assertRaises(RegisterError):
+            Register.load(path, "OTHER-BOARD")
+        path.write_text("{ not json", encoding="utf-8")
+        with self.assertRaises(RegisterError):
+            Register.load(path, "PILOT-1")
+
+
+class ParserValidation(Base):
+    def test_report_disagrees_with_parser(self):
+        d = pilot_design()
+        rows = [r if r[:2] != ["U3", "3"] else ["U3", "3", "SDA_X"] for r in connectivity_rows(d)]
+        run = run_one("R-VAL-001", build_inputs(self.ws, d, report_rows=rows))
+        self.assertEqual(failed_subjects(run), {"net:I2C_SDA"})
+
+    def test_parser_split_a_net(self):
+        d = pilot_design()
+        report = connectivity_rows(d)
+        move_node(d, "R1.2", "RESET_N_B")
+        run = run_one("R-VAL-001", build_inputs(self.ws, d, report_rows=report))
+        self.assertEqual(failed_subjects(run), {"reportnet:RESET_N"})
+
+    def test_pin_missing_from_report_makes_its_net_indeterminate(self):
+        d = pilot_design()
+        rows = [r for r in connectivity_rows(d) if r[:2] != ["U2", "6"]]
+        run = run_one("R-VAL-001", build_inputs(self.ws, d, report_rows=rows))
+        self.assertEqual(failed_subjects(run), {"pin:U2.6"})
+        self.assertIn("net:UART_RX", indeterminate_subjects(run))
+
+    def test_pin_on_two_report_nets_is_indeterminate(self):
+        d = pilot_design()
+        rows = connectivity_rows(d) + [["U2", "6", "OTHER"]]
+        run = run_one("R-VAL-001", build_inputs(self.ws, d, report_rows=rows))
+        self.assertIn("pin:U2.6", indeterminate_subjects(run))
+        self.assertIn("net:UART_RX", indeterminate_subjects(run))
+
+    def test_missing_report_is_indeterminate_not_pass(self):
+        runs = run_rules(build_inputs(self.ws, report_rows=None), RULES_1A)
+        val = next(r for r in runs if r.rule_id == "R-VAL-001")
+        self.assertEqual(val.outcome, Outcome.INDETERMINATE)
+        reg = Register("PILOT-1")
+        reg.apply_runs(runs, "r1", "t1")
+        self.assertEqual(decide_label(runs, reg, True).label, Label.INCOMPLETE)
+
+
+class CapabilityGating(Base):
+    def test_missing_capability_makes_rules_unsupported(self):
+        d = pilot_design()
+        d["capabilities"]["pin_electrical_types"] = {"present": False, "note": "export carries no pin types"}
+        runs = {r.rule_id: r for r in run_rules(build_inputs(self.ws, d), RULES_1A)}
+        self.assertEqual(runs["R-CONN-002"].outcome, Outcome.UNSUPPORTED)
+        self.assertEqual(runs["R-VAR-002"].outcome, Outcome.UNSUPPORTED)
+        self.assertIn("export carries no pin types", runs["R-CONN-002"].reason)
+        self.assertEqual(runs["R-CONN-001"].outcome, Outcome.PASS)
+
+    def test_option_groups_must_be_declared(self):
+        run = run_one("R-VAR-003", build_inputs(self.ws, config={k: v for k, v in PILOT_CONFIG.items() if k != "option_groups"}))
+        self.assertEqual(run.outcome, Outcome.INDETERMINATE)
+        run = run_one("R-VAR-003", build_inputs(self.ws, config={**PILOT_CONFIG, "option_groups": []}, tag="b"))
+        self.assertEqual(run.outcome, Outcome.NOT_APPLICABLE)
+
+    def test_bom_without_dnp_column_is_indeterminate(self):
+        path = self.ws.write_csv("nodnp.csv", BOM_HEADER[:-1], [r[:-1] for r in pilot_bom_rows()])
+        inputs = ReviewInputs(design_from_dict(pilot_design()), (load_bom_csv(path, "BASE"),), None, config_from_dict(PILOT_CONFIG))
+        self.assertEqual(run_one("R-VAR-001", inputs).outcome, Outcome.INDETERMINATE)
+        self.assertEqual(run_one("R-BOM-005", inputs).outcome, Outcome.INDETERMINATE)
+
+    def test_two_boms_need_an_explicit_schematic_dnp_variant(self):
+        cfg = config_from_dict(PILOT_CONFIG)
+        a = load_bom_csv(self.ws.write_csv("a.csv", BOM_HEADER, pilot_bom_rows()), "BASE")
+        rows = pilot_bom_rows()
+        rows[6][6], rows[7][6] = "", "DNP"
+        b = load_bom_csv(self.ws.write_csv("b.csv", BOM_HEADER, rows), "ALT")
+        design = design_from_dict(pilot_design())
+        forward = run_one("R-BOM-005", ReviewInputs(design, (a, b), None, cfg))
+        reverse = run_one("R-BOM-005", ReviewInputs(design, (b, a), None, cfg))
+        self.assertEqual(forward.outcome, Outcome.INDETERMINATE)
+        self.assertEqual(forward.to_dict(), reverse.to_dict())
+        named = config_from_dict({**PILOT_CONFIG, "schematic_dnp_variant": "BASE"})
+        self.assertEqual(run_one("R-BOM-005", ReviewInputs(design, (b, a), None, named)).outcome, Outcome.PASS)
+
+    def test_variants_only_authority_needs_an_approver(self):
+        with self.assertRaises(ConfigError):
+            config_from_dict({"schematic_dnp_authority": "variants_only"})
+        run = run_one("R-BOM-005", build_inputs(self.ws, config=ALTIUM_CONFIG))
+        self.assertEqual(run.outcome, Outcome.NOT_APPLICABLE)
+        self.assertIn("A. Engineer", run.reason)
+
+
+class EvidenceContract(Base):
+    def _broken(self, kinds, evidence):
+        class Broken(Rule):
+            rule_id, version, title, description = "R-TEST-001", "0", "broken", "broken"
+            severity = Severity.LOW
+            evidence_kinds = frozenset(kinds)
+
+            def evaluate(self, inputs):
+                ev = RuleEvaluation()
+                ev.fail("net:X", "broken", Severity.LOW, evidence(inputs))
+                return ev
+
+        return Broken()
+
+    def test_fail_without_evidence_is_a_rule_bug(self):
+        with self.assertRaises(RuleContractError):
+            evaluate_rule(self._broken({EvidenceKind.NETLIST}, lambda i: []), build_inputs(self.ws))
+
+    def test_fail_with_undeclared_evidence_kind_is_a_rule_bug(self):
+        rule = self._broken({EvidenceKind.NETLIST}, lambda i: [bom_file_evidence(i.boms[0], "wrong kind")])
+        with self.assertRaises(RuleContractError):
+            evaluate_rule(rule, build_inputs(self.ws))
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+class Helpers(unittest.TestCase):
+    def test_net_name_normalisation(self):
+        self.assertEqual(normalize_net_leaf("+3.3V"), normalize_net_leaf("3V3"))
+        self.assertEqual(normalize_net_leaf("3P3V"), "3V3")
+        self.assertNotEqual(normalize_net_leaf("VIN+"), normalize_net_leaf("VIN-"))
+        self.assertNotEqual(normalize_net_leaf("USB_DP"), normalize_net_leaf("USB_DN"))
+        self.assertNotEqual(normalize_net_leaf("-5V"), normalize_net_leaf("+5V"))
+        self.assertEqual(normalize_net_leaf("+5V"), normalize_net_leaf("5V"))
+
+    def test_digit_insertion_ignores_bus_members_and_suffixes(self):
+        self.assertTrue(_digit_inserted_mid("I2CSDA", "I2C1SDA"))
+        self.assertFalse(_digit_inserted_mid("ADDR1", "ADDR11"))
+        self.assertFalse(_digit_inserted_mid("RESET", "RESETN"))
+        self.assertFalse(_digit_inserted_mid("DATA1N", "DATA11N"))
+        self.assertTrue(_digit_inserted_mid("SPICS", "SPI2CS"))
+        self.assertFalse(_digit_inserted_mid("D0", "D10"))
+
+    def test_footprints(self):
+        self.assertTrue(footprints_match("Resistor_SMD:R_0402", "R_0402"))
+        self.assertTrue(footprints_match("r_0402", "R_0402 "))
+        self.assertFalse(footprints_match("R_0402", "R_0603"))
+
+    def test_designator_expansion(self):
+        refs, issues = expand_refdes("C1-C3, C7;R2 r4")
+        self.assertEqual(refs, ["C1", "C2", "C3", "C7", "R2", "R4"])
+        self.assertEqual(issues, [])
+        refs, issues = expand_refdes("C1-R3")
+        self.assertEqual(refs, ["C1-R3"])
+        self.assertTrue(issues)
+
+    def test_dnp_cells(self):
+        self.assertTrue(parse_dnp("DNP", inverted=False))
+        self.assertFalse(parse_dnp("", inverted=False))
+        self.assertTrue(parse_dnp("No", inverted=True))
+        self.assertFalse(parse_dnp("Yes", inverted=True))
+        self.assertIsNone(parse_dnp("", inverted=True))
+        self.assertIsNone(parse_dnp("maybe", inverted=False))
+
+
+class Naming(Base):
+    def test_bipolar_rails_are_not_a_collision(self):
+        d = pilot_design()
+        add_part(d, "U9", _pins(("1", "VP", "power_in"), ("2", "VN", "power_in")))
+        add_net(d, "+5V", "U9.1")
+        add_net(d, "-5V", "U9.2")
+        self.assertEqual(run_one("R-NAME-001", build_inputs(self.ws, d)).failures, ())
+
+    def test_slash_names_are_global_without_hierarchy(self):
+        d = pilot_design()
+        d["capabilities"]["hierarchy"]["present"] = False
+        add_part(d, "U9", _pins(("1", "EN", "input")))
+        add_net(d, "/mcu/EN", "U9.1")
+        run = run_one("R-NAME-001", build_inputs(self.ws, d))
+        self.assertEqual(run.failures, ())  # '/pwr/EN' and '/mcu/EN' are different global names
+
+
+class BomLoading(Base):
+    def test_title_rows_semicolons_cp1252_and_fitted_column(self):
+        path = self.ws.root / "odd.csv"
+        text = "Project PILOT-1 BOM;;;\nRev B;;;\nRef Des;Qty;Comment;Fitted\nC1, C4;2;10µF;Yes\nR5;1;0R;No\n"
+        path.write_bytes(text.encode("cp1252"))
+        bom = load_bom_csv(path, "BASE")
+        self.assertEqual([l.refdes for l in bom.lines], [("C1", "C4"), ("R5",)])
+        self.assertEqual(bom.lines[0].row, 4)
+        self.assertEqual(bom.dnp_state(), {"C1": False, "C4": False, "R5": True})
+        self.assertTrue(values_match(bom.lines[0].value, "10uF"))
+
+    def test_row_without_designator_is_an_issue(self):
+        path = self.ws.write_csv("issue.csv", BOM_HEADER, pilot_bom_rows() + [["", "1", "10k", "", "", "", ""]])
+        bom = load_bom_csv(path, "BASE")
+        self.assertEqual(len(bom.issues), 1)
+        run = run_one("R-BOM-001", ReviewInputs(design_from_dict(pilot_design()), (bom,), None, config_from_dict(PILOT_CONFIG)))
+        self.assertEqual(run.outcome, Outcome.INDETERMINATE)
+
+
+class DesignSchema(unittest.TestCase):
+    def test_all_problems_reported_at_once(self):
+        d = pilot_design()
+        d["components"].append(copy.deepcopy(component(d, "R1")))
+        d["nets"][0]["nodes"].append({"refdes": "U9", "pin": "1"})
+        d["nets"][1]["nodes"].append({"refdes": "U1", "pin": "1"})
+        component(d, "U2")["pins"][0]["type"] = "power-ish"
+        with self.assertRaises(DesignSchemaError) as ctx:
+            design_from_dict(d)
+        text = "\n".join(ctx.exception.problems)
+        for expected in ("R1", "U9.1", "U1.1 is on two nets", "unknown type"):
+            self.assertIn(expected, text)
+
+    def test_capabilities_are_required(self):
+        d = pilot_design()
+        del d["capabilities"]
+        with self.assertRaises(DesignSchemaError):
+            design_from_dict(d)
+
+
+# --------------------------------------------------------------------------- manifest and baseline
+
+
+class Baseline(Base):
+    def _records(self, **overrides):
+        netlist = self.ws.root / "pilot.net"
+        netlist.write_text("raw netlist placeholder\n", encoding="utf-8")
+        bom = self.ws.write_csv("bom.csv", BOM_HEADER, pilot_bom_rows())
+        inputs = [InputFile.from_path("netlist", netlist), InputFile.from_path("bom:BASE", bom)]
+        export = {
+            "snapshot_id": "SNAP-7", "design_revision": "B", "ecad_tool": "Tool", "ecad_tool_version": "1.0",
+            "exported_at": "2026-11-16T14:00:00+00:00",
+            "files": {"netlist": sha256_file(netlist), "bom:BASE": sha256_file(bom)},
+        }
+        baseline = {"snapshot_id": "SNAP-7", "design_revision": "B", "released_at": "2026-11-16T13:00:00+00:00"}
+        export.update(overrides.get("export", {}))
+        baseline.update(overrides.get("baseline", {}))
+        exp = ExportRecord.load(self.ws.write_json("export.json", export))
+        base = BaselineRecord.load(self.ws.write_json("baseline.json", baseline))
+        return exp, base, inputs, sha256_file(netlist)
+
+    def test_traced(self):
+        exp, base, inputs, net_sha = self._records()
+        self.assertTrue(check_baseline(exp, base, inputs, "B", net_sha, allow_untraced=False).traced)
+
+    def test_stale_export_blocks(self):
+        exp, base, inputs, net_sha = self._records(baseline={"released_at": "2026-11-16T15:00:00+00:00"})
+        with self.assertRaises(BaselineError) as ctx:
+            check_baseline(exp, base, inputs, "B", net_sha, allow_untraced=False)
+        self.assertIn("stale export", str(ctx.exception))
+
+    def test_changed_file_blocks(self):
+        exp, base, inputs, net_sha = self._records(export={"files": {"netlist": "0" * 64, "bom:BASE": "1" * 64}})
+        with self.assertRaises(BaselineError):
+            check_baseline(exp, base, inputs, "B", net_sha, allow_untraced=False)
+
+    def test_design_parsed_from_another_netlist_blocks(self):
+        exp, base, inputs, _ = self._records()
+        with self.assertRaises(BaselineError):
+            check_baseline(exp, base, inputs, "B", "f" * 64, allow_untraced=False)
+
+    def test_untraced_needs_explicit_permission(self):
+        with self.assertRaises(BaselineError):
+            check_baseline(None, None, [], "B", None, allow_untraced=False)
+        self.assertFalse(check_baseline(None, None, [], "B", None, allow_untraced=True).traced)
+
+    def test_content_id_is_deterministic(self):
+        exp, base, inputs, net_sha = self._records()
+        status = check_baseline(exp, base, inputs, "B", net_sha, False)
+        rules = {r.rule_id: r.version for r in RULES_1A}
+        a = build_manifest(inputs, RULESET_ID, rules, "cfg", status, "t1")
+        b = build_manifest(inputs, RULESET_ID, rules, "cfg", status, "t2")
+        self.assertEqual(a.content_id, b.content_id)
+        self.assertNotEqual(a.content_id, build_manifest(inputs, RULESET_ID, rules, "cfg2", status, "t1").content_id)
+
+
+# --------------------------------------------------------------------------- coverage matrix
+
+
+class Coverage(Base):
+    MATRIX = SKILL_ROOT / "references" / "coverage_matrix.csv"
+
+    def test_shipped_matrix_matches_the_rule_list(self):
+        self.assertEqual(validate_coverage(load_coverage(self.MATRIX), [r.rule_id for r in RULES]), [])
+
+    def test_matrix_problems_are_caught(self):
+        rows = [r for r in load_coverage(self.MATRIX) if r.rule_id != "R-VAR-003"]
+        rows.append(CoverageRow("C-999", "Power", "Something", "Later", "deferred", "", "", "Design engineer"))
+        rows.append(CoverageRow("C-998", "Power", "Other", "Later", "not_applicable", "", "x", "Design engineer"))
+        problems = "\n".join(validate_coverage(rows, [r.rule_id for r in RULES_1A]))
+        self.assertIn("R-VAR-003 has no coverage-matrix row", problems)
+        self.assertIn("covered_until_built_by is required", problems)
+        self.assertIn("automation must be one of", problems)
+
+    def test_header_only_matrix_is_refused(self):
+        path = self.ws.root / "empty.csv"
+        path.write_text(self.MATRIX.read_text(encoding="utf-8").splitlines()[0] + "\n", encoding="utf-8")
+        with self.assertRaises(CoverageError):
+            load_coverage(path)
+
+
+# --------------------------------------------------------------------------- Altium parser
+
+
+def write_xlsx(path: Path, rows: list[list], extra_sheets: tuple[tuple[str, str | None], ...] = ()) -> Path:
+    """Write a minimal workbook the way a spreadsheet export does: shared strings, numbers as numbers.
+
+    ``rows`` holds str cells (text), int cells (number-typed) and None (no cell). An empty row
+    is left out of the sheet XML, as Excel leaves it out. ``extra_sheets`` adds (name, state)
+    worksheets after the first; state is None (visible) or "hidden".
+    """
+    strings: list[str] = []
+    body = []
+    for r, row in enumerate(rows, start=1):
+        cells = []
+        for c, value in enumerate(row):
+            ref = f"{chr(ord('A') + c)}{r}"
+            if isinstance(value, int):
+                cells.append(f'<c r="{ref}"><v>{value}</v></c>')
+            elif value is not None:
+                if value not in strings:
+                    strings.append(value)
+                cells.append(f'<c r="{ref}" t="s"><v>{strings.index(value)}</v></c>')
+        if cells:
+            body.append(f'<row r="{r}">{"".join(cells)}</row>')
+    main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    names = [("Sheet1", None), *extra_sheets]
+    sheets = "".join(
+        f'<sheet name="{name}" sheetId="{i}" r:id="rId{i}"' + (f' state="{state}"' if state else "") + "/>"
+        for i, (name, state) in enumerate(names, start=1)
+    )
+    rels = "".join(
+        f'<Relationship Id="rId{i}" Type="{rel}/worksheet" Target="worksheets/sheet{i}.xml"/>'
+        for i in range(1, len(names) + 1)
+    )
+    escape = lambda s: s.replace("&", "&amp;").replace("<", "&lt;")  # noqa: E731
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("xl/workbook.xml", f'<workbook xmlns="{main}" xmlns:r="{rel}"><sheets>{sheets}</sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels",
+                   f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>')
+        z.writestr("xl/sharedStrings.xml",
+                   f'<sst xmlns="{main}">' + "".join(f"<si><t>{escape(s)}</t></si>" for s in strings) + "</sst>")
+        z.writestr("xl/worksheets/sheet1.xml", f'<worksheet xmlns="{main}"><sheetData>{"".join(body)}</sheetData></worksheet>')
+        for i in range(2, len(names) + 1):
+            z.writestr(f"xl/worksheets/sheet{i}.xml", f'<worksheet xmlns="{main}"><sheetData/></worksheet>')
+    return path
+
+
+class SpreadsheetBom(Base):
+    """BOMs as the ECAD tool exports them: a workbook with a title block (first real export, 2026-11-30)."""
+
+    ROWS = [
+        ["Bill of Materials for Variant [Board - 002]"],
+        [],
+        ["MPN", "Description", "Designator", "Quantity"],
+        ["Name", "Description", "Designator", "Quantity"],  # the ECAD field names, repeated under the captions
+        ["LM317", "Regulator", "U1", 1],
+        ["0430450227", "Connector, kept as text", "J1, J2", 2],
+        [430450227, "Connector, typed into a number cell", "J3", 1],
+    ]
+
+    def test_workbook_with_title_block_and_second_header_row(self):
+        bom = load_bom(write_xlsx(self.ws.root / "bom.xlsx", self.ROWS), "BASE")
+        self.assertEqual(dict(bom.columns), {"refdes": "Designator", "quantity": "Quantity", "mpn": "MPN"})
+        self.assertEqual([l.refdes for l in bom.lines], [("U1",), ("J1", "J2"), ("J3",)])
+        self.assertEqual([l.row for l in bom.lines], [5, 6, 7])  # the rows Excel shows; the empty row 2 counts
+        self.assertEqual([l.quantity for l in bom.lines], [1, 2, 1])
+        self.assertEqual(bom.lines[1].mpn, "0430450227")
+
+    def test_text_field_stored_as_a_number_is_reported_not_trusted(self):
+        bom = load_bom(write_xlsx(self.ws.root / "bom.xlsx", self.ROWS), "BASE")
+        self.assertEqual(bom.issues, ((7, "MPN cell is stored as a number (430450227), not text; "
+                                          "leading zeros or formatting may have been lost"),))
+        design = pilot_design()
+        run = run_one("R-BOM-001", ReviewInputs(design_from_dict(design), (bom,), None, config_from_dict(PILOT_CONFIG)))
+        self.assertIn("variant:BASE:row:7", indeterminate_subjects(run))
+        # Positive control: number-typed quantities are what a quantity should be, and are not reported.
+        clean = load_bom(write_xlsx(self.ws.root / "clean.xlsx", self.ROWS[:6]), "BASE")
+        self.assertEqual(clean.issues, ())
+
+    def test_cell_mapped_to_two_fields_is_reported_once(self):
+        bom = load_bom(write_xlsx(self.ws.root / "bom.xlsx", self.ROWS), "BASE", {"value": "MPN"})
+        self.assertEqual(len(bom.issues), 1)
+        self.assertEqual((bom.lines[0].value, bom.lines[0].mpn), ("LM317", "LM317"))
+
+    def test_workbook_that_cannot_be_read_unambiguously_is_refused(self):
+        two = write_xlsx(self.ws.root / "two.xlsx", self.ROWS, extra_sheets=(("Notes", None),))
+        with self.assertRaises(BomError) as ctx:
+            load_bom(two, "BASE")
+        self.assertIn("expected one visible worksheet, found 2", str(ctx.exception))
+        hidden = write_xlsx(self.ws.root / "hidden.xlsx", self.ROWS, extra_sheets=(("Lookup", "hidden"),))
+        self.assertEqual(len(load_bom(hidden, "BASE").lines), 3)  # a hidden sheet is not a candidate
+        fake = self.ws.root / "fake.xlsx"
+        fake.write_text("Designator,Quantity\nU1,1\n", encoding="utf-8")
+        with self.assertRaises(BomError) as ctx:
+            load_bom(fake, "BASE")
+        self.assertIn("not a valid .xlsx file", str(ctx.exception))
+
+    def test_csv_with_a_second_header_row_and_extension_dispatch(self):
+        path = self.ws.write_csv("two_headers.csv", ["MPN", "Designator", "Quantity"],
+                                 [["Name", "Designator", "Quantity"], ["LM317", "U1", "1"]])
+        bom = load_bom(path, "BASE")
+        self.assertEqual([(l.row, l.refdes) for l in bom.lines], [(3, ("U1",))])
+        self.assertEqual(bom.issues, ())
+
+
+def protel2_text(extra_nodes: tuple[str, ...] = (), u7_block: tuple[str, ...] | None = None) -> str:
+    """A hand-written Protel netlist 2.0, shaped like the first real export (CRLF, padded type column)."""
+    u7 = u7_block or ("DESIGNATOR", "U7", "FOOTPRINT", "TSSOP24", "PARTTYPE", "PCA9535APW,118",
+                      "DESCRIPTION", "16-bit I2C expander", "Component Kind", "Standard", "", "*")
+    lines = [
+        "PROTEL NETLIST 2.0",
+        "[", *u7, "]",
+        "[", "DESIGNATOR", "U6", "FOOTPRINT", "SOT23-6", "PARTTYPE", "LM5050Q0MK-1/NOPB", "DESCRIPTION",
+        "Ideal diode controller", "Ibis Model", "", "", "*", "", "*", "]",
+        "[", "DESIGNATOR", "R1", "FOOTPRINT", "RESC1608", "PARTTYPE", "Resistor 10 k 0603", "DESCRIPTION", "", "", "*", "]",
+        "[", "DESIGNATOR", "MH1", "FOOTPRINT", "HOLE_M3", "PARTTYPE", "Mounting Hole", "DESCRIPTION", "", "", "*", "]",
+        "(", "3V3", "U7-24 PCA9535APW,118-VDD Power        ", "R1-1 Resistor 10 k 0603-1 Passive      ", ")",
+        "(", "WIND_ACT", "U7-7 PCA9535APW,118-P0 3 IO           ", "U6-4 LM5050Q0MK-1/NOPB-IN Input        ", ")",
+        "(", "I2C_INT", "U7-1 PCA9535APW,118-I\\N\\T\\ OpenCollector", "R1-2 Resistor 10 k 0603-2 Passive      ",
+        *extra_nodes, ")",
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+class AltiumProtel2(Base):
+    """Protel netlist 2.0: the format of the first real export (2026-11-30)."""
+
+    def test_names_and_types_every_connected_pin(self):
+        netlist = parse_protel(protel2_text())
+        self.assertEqual(netlist.version, 2)
+        doc = build_design(netlist, "P2", "A", "0" * 64)
+        design = design_from_dict(doc)
+        self.assertEqual({p.number: (p.name, p.type) for p in design.components["U7"].pins},
+                         {"1": ("I\\N\\T\\", "open_collector"), "7": ("P0 3", "bidirectional"), "24": ("VDD", "power")})
+        self.assertEqual({p.number: (p.name, p.type) for p in design.components["U6"].pins}, {"4": ("IN", "input")})
+        self.assertEqual({p.number: (p.name, p.type) for p in design.components["R1"].pins},
+                         {"1": ("1", "passive"), "2": ("2", "passive")})
+        self.assertEqual(design.components["MH1"].pins, ())  # a part on no net is kept, with no pins
+        self.assertEqual(design.components["U6"].value, "LM5050Q0MK-1/NOPB")
+        self.assertEqual(design.components["U6"].footprint, "SOT23-6")
+        self.assertEqual(design.net_of_pin[("U7", "7")], "WIND_ACT")
+        self.assertEqual(doc["design"]["source_format"], "Protel netlist 2.0")
+        self.assertIn(Capability.PIN_ELECTRICAL_TYPES, design.capabilities.present)
+        # Still only connected pins, and no no-connect markers: those capabilities stay absent.
+        self.assertNotIn(Capability.COMPLETE_PIN_LISTS, design.capabilities.present)
+        self.assertNotIn(Capability.NO_CONNECT_MARKERS, design.capabilities.present)
+
+    def test_original_format_still_reports_no_pin_types(self):
+        design = design_from_dict(build_design(parse_protel(protel_text(pilot_design())), "P1", "A", "0" * 64))
+        self.assertNotIn(Capability.PIN_ELECTRICAL_TYPES, design.capabilities.present)
+
+    def test_lines_that_do_not_fit_the_format_are_reported(self):
+        text = protel2_text(extra_nodes=(
+            "U6-5 LM5050Q0MK-1/NOPB-GATE Analog       ",  # unknown electrical type
+            "U6-6 SOMETHING_ELSE-OUT Passive      ",      # pin field does not start with the part's comment
+            "U6-3",                                        # no pin name or type at all
+        ))
+        with self.assertRaises(AltiumParseError) as ctx:
+            parse_protel(text)
+        problems = ctx.exception.problems
+        self.assertEqual(len(problems), 3, problems)
+        self.assertTrue(any("U6.5 has unknown electrical type 'Analog'" in p for p in problems))
+        self.assertTrue(any("U6.6" in p and "does not start with the part's comment" in p for p in problems))
+        self.assertTrue(any("U6.3 has no pin name and electrical type" in p for p in problems))
+
+    def test_malformed_component_blocks_are_reported(self):
+        odd = ("DESIGNATOR", "U7", "FOOTPRINT", "TSSOP24", "PARTTYPE", "PCA9535APW,118", "DESCRIPTION",
+               "first line of a description", "that runs over two lines", "", "*")
+        with self.assertRaises(AltiumParseError) as ctx:
+            parse_protel(protel2_text(u7_block=odd))
+        self.assertTrue(any("odd number of lines" in p for p in ctx.exception.problems))
+        shuffled = ("FOOTPRINT", "TSSOP24", "DESIGNATOR", "U7", "PARTTYPE", "PCA9535APW,118", "DESCRIPTION", "", "", "*")
+        with self.assertRaises(AltiumParseError) as ctx:
+            parse_protel(protel2_text(u7_block=shuffled))
+        self.assertTrue(any("does not start with the fields DESIGNATOR, FOOTPRINT, PARTTYPE, DESCRIPTION" in p
+                            for p in ctx.exception.problems))
+
+    def test_pin_file_may_add_to_the_netlist_but_not_contradict_it(self):
+        netlist = parse_protel(protel2_text())
+        adds = [["U7", "9", "P0 5", "I/O", "False", "False", "io.SchDoc"]]  # an unconnected pin the netlist cannot list
+        attrs, cols = load_pin_attributes(self.ws.write_csv("adds.csv", PIN_HEADER, adds))
+        design = design_from_dict(build_design(netlist, "P2", "A", "0" * 64, attrs, cols, "1" * 64))
+        self.assertEqual([p.number for p in design.components["U7"].pins], ["1", "7", "9", "24"])
+        self.assertIn(Capability.PIN_ELECTRICAL_TYPES, design.capabilities.present)
+        clash = [["U7", "24", "VDD", "Input", "False", "False", "io.SchDoc"]]
+        attrs, cols = load_pin_attributes(self.ws.write_csv("clash.csv", PIN_HEADER, clash))
+        with self.assertRaises(AltiumParseError) as ctx:
+            build_design(netlist, "P2", "A", "0" * 64, attrs, cols, "1" * 64)
+        self.assertIn("pin U7.24: the pin-attribute file says input, the netlist says power", str(ctx.exception))
+
+
+ALTIUM_TYPE = {"input": "Input", "bidirectional": "I/O", "output": "Output", "passive": "Passive",
+               "power_in": "Power", "power_out": "Power", "open_collector": "Open Collector", "tri_state": "HiZ"}
+PIN_HEADER = ["Owner", "Pin Designator", "Name", "Electrical Type", "Hidden", "No ERC", "Document"]
+
+
+def protel_text(design: dict) -> str:
+    """Write the fixture as Altium writes a Protel netlist (CRLF, six-line component blocks)."""
+    lines: list[str] = []
+    for c in design["components"]:
+        lines += ["[", c["refdes"], c.get("footprint") or "", c.get("value") or "", "", "", "", "]"]
+    for net in design["nets"]:
+        lines += ["(", net["name"], *[f'{n["refdes"]}-{n["pin"]}' for n in net["nodes"]], ")"]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def pin_rows(design: dict) -> list[list[str]]:
+    rows = []
+    for c in design["components"]:
+        for p in c["pins"]:
+            rows.append([c["refdes"], p["number"], p.get("name") or "", ALTIUM_TYPE[p["type"]],
+                         "False", "True" if p.get("no_connect") else "False", c["sheet"]])
+    return rows
+
+
+class AltiumParser(Base):
+    def _parse(self, design: dict, pins: list[list[str]] | None = None, asserted_by: str | None = None,
+               no_erc_nc: bool = False) -> dict:
+        netlist = parse_protel(protel_text(design))
+        attrs, cols = ({}, set())
+        if pins is not None:
+            attrs, cols = load_pin_attributes(self.ws.write_csv("pins.csv", PIN_HEADER, pins))
+        return build_design(netlist, "PILOT-1", "B", "0" * 64, attrs, cols, "1" * 64 if pins else None,
+                            asserted_by, no_erc_nc)
+
+    def _inputs(self, doc: dict, config=None) -> ReviewInputs:
+        cfg = config_from_dict(config or PILOT_CONFIG)
+        bom = load_bom_csv(self.ws.write_csv("bom.csv", BOM_HEADER, pilot_bom_rows()), "BASE")
+        rep = load_connectivity_csv(self.ws.write_csv("conn.csv", ["RefDes", "Pin", "Net"], connectivity_rows(pilot_design())),
+                                    cfg.report_ignore_net_regex)
+        return ReviewInputs(design_from_dict(doc), (bom,), rep, cfg)
+
+    def test_connectivity_survives_the_round_trip(self):
+        fixture = pilot_design()
+        parsed = design_from_dict(self._parse(fixture))
+        self.assertEqual(parsed.net_of_pin, design_from_dict(fixture).net_of_pin)
+        self.assertEqual(set(parsed.components), {c["refdes"] for c in fixture["components"]})
+        self.assertEqual(parsed.components["R2"].value, "4k7")
+        self.assertEqual(parsed.components["R2"].footprint, "Resistor_SMD:R_0402")
+
+    def test_netlist_alone_declares_what_it_lacks(self):
+        runs = {r.rule_id: r for r in run_rules(self._inputs(self._parse(pilot_design())), RULES_1A)}
+        unsupported = {k for k, r in runs.items() if r.outcome is Outcome.UNSUPPORTED}
+        self.assertEqual(unsupported, {"R-CONN-002", "R-CONN-003", "R-PORT-001", "R-BOM-005", "R-VAR-002"})
+        self.assertTrue(all(r.outcome is Outcome.PASS for k, r in runs.items() if k not in unsupported),
+                        {k: r.outcome.value for k, r in runs.items()})
+
+    def test_asserted_pin_file_and_declared_conventions_enable_the_pin_rules(self):
+        doc = self._parse(pilot_design(), pin_rows(pilot_design()), "A. Engineer", no_erc_nc=True)
+        self.assertIn("asserted complete by A. Engineer", doc["capabilities"]["complete_pin_lists"]["note"])
+        runs = {r.rule_id: r for r in run_rules(self._inputs(doc, ALTIUM_CONFIG), RULES_1A)}
+        self.assertEqual({k for k, r in runs.items() if r.outcome is Outcome.UNSUPPORTED}, {"R-PORT-001"})
+        self.assertEqual(runs["R-BOM-005"].outcome, Outcome.NOT_APPLICABLE)
+        self.assertTrue(all(r.outcome is Outcome.PASS for k, r in runs.items() if k not in ("R-PORT-001", "R-BOM-005")),
+                        {k: (r.outcome.value, [x.message for x in r.results]) for k, r in runs.items()})
+
+    def test_altium_power_pins_are_ambiguous_not_sources(self):
+        doc = self._parse(pilot_design(), pin_rows(pilot_design()), "A. Engineer", no_erc_nc=True)
+        self.assertEqual(design_from_dict(doc).components["U1"].pin_map["3"].type, "power")
+        cfg = {**ALTIUM_CONFIG, "supply_nets": []}
+        run = run_one("R-CONN-002", self._inputs(doc, cfg))
+        self.assertIn("net:GND", indeterminate_subjects(run))
+
+    def test_no_erc_is_not_a_no_connect_without_the_declared_convention(self):
+        doc = self._parse(pilot_design(), pin_rows(pilot_design()), "A. Engineer")
+        self.assertFalse(doc["capabilities"]["no_connect_markers"]["present"])
+        self.assertNotIn("no_connect", json.dumps([c["pins"] for c in doc["components"]]))
+        rows = pin_rows(pilot_design())
+        for r in rows:
+            if r[:2] == ["U2", "3"]:
+                r[5] = "True"  # No ERC on a connected pin
+        doc = self._parse(pilot_design(), rows, "A. Engineer", no_erc_nc=True)
+        self.assertFalse(design_from_dict(doc).components["U2"].pin_map["3"].no_connect)
+        self.assertTrue(design_from_dict(doc).components["U2"].pin_map["7"].no_connect)
+
+    def test_seeded_error_found_through_the_parser(self):
+        d = pilot_design()
+        component(d, "U2")["pins"].append({"number": "11", "name": "PA0", "type": "bidirectional"})
+        doc = self._parse(d, pin_rows(d), "A. Engineer", no_erc_nc=True)
+        self.assertEqual(failed_subjects(run_one("R-CONN-003", self._inputs(doc))), {"pin:U2.11"})
+
+    def test_completeness_assertion_is_checked_against_netlist_pins(self):
+        rows = [r for r in pin_rows(pilot_design()) if r[:2] != ["U2", "3"]]
+        with self.assertRaises(AltiumParseError) as ctx:
+            self._parse(pilot_design(), rows, "A. Engineer")
+        self.assertIn("U2.3", str(ctx.exception))
+
+    def test_unknown_altium_type_is_refused(self):
+        rows = pin_rows(pilot_design())
+        rows[0][3] = "Analog"
+        with self.assertRaises(AltiumParseError):
+            self._parse(pilot_design(), rows)
+
+    def test_malformed_netlist_reports_every_problem(self):
+        text = "[\r\nU1\r\nSOIC8\r\nLM317\r\n]\r\n(\r\nVIN\r\nU1-1\r\nU9-2\r\n)\r\n(\r\nVOUT\r\nU1-1\r\n)\r\n(\r\nOPEN\r\nU1-3\r\n"
+        with self.assertRaises(AltiumParseError) as ctx:
+            parse_protel(text)
+        problems = ctx.exception.problems
+        self.assertEqual(len(problems), 3, problems)
+        self.assertTrue(any("never closed" in p for p in problems))
+        self.assertTrue(any("'U9-2'" in p and "known designator" in p for p in problems))
+        self.assertTrue(any("U1.1 is on nets 'VIN' and 'VOUT'" in p for p in problems))
+
+    def test_pin_on_two_nets_and_node_splitting(self):
+        with self.assertRaises(AltiumParseError) as ctx:
+            parse_protel("[\nU1\n\n\n]\n(\nA\nU1-1\n)\n(\nB\nU1-1\n)\n")
+        self.assertIn("U1.1", str(ctx.exception))
+        self.assertEqual(split_node("U1-A1", {"U1": 1}), (("U1", "A1"), ""))
+        self.assertEqual(split_node("U1-A-1", {"U1": 1}), (("U1", "A-1"), ""))
+        node, problem = split_node("U1-A-1", {"U1": 1, "U1-A": 1})
+        self.assertIsNone(node)
+        self.assertIn("ambiguous", problem)
+
+    def test_part_without_a_footprint_does_not_block_the_board(self):
+        text = "[\nU1\nSOIC8\nLM317\n\n\n\n]\n[\nTP1\n\nTestPoint\n\n\n\n]\n(\nN1\nU1-1\nTP1-1\n)\n"
+        design = design_from_dict(build_design(parse_protel(text), "X", "A", "0" * 64))
+        self.assertIsNone(design.components["TP1"].footprint)
+        bom = load_bom_csv(self.ws.write_csv("tp.csv", ["Designator", "Footprint"], [["U1", "SOIC8"], ["TP1", "TP_1mm"]]),
+                           "BASE")
+        run = run_one("R-BOM-004", ReviewInputs(design, (bom,), None, config_from_dict({})))
+        self.assertEqual(indeterminate_subjects(run), {"variant:BASE:refdes:TP1"})
+        self.assertTrue(run.subject_passed("variant:BASE:refdes:U1"))
+
+    def test_golden_netlist_written_by_hand(self):
+        """A separately prepared netlist and expected mapping, not derived from the pilot fixture."""
+        golden = (
+            "[\r\nC7\r\nCAPC1608X90N\r\n100nF 50V X7R\r\n\r\n\r\n\r\n]\r\n"
+            "[\r\nU4\r\nBGA64\r\nFPGA-X\r\n\r\n\r\n\r\n]\r\n"
+            "[\r\nR11\r\nRESC1005X40N\r\n4k7\r\n\r\n\r\n\r\n]\r\n"
+            "(\r\nNetC7_1\r\nC7-1\r\nU4-A1\r\n)\r\n"
+            "(\r\nGND\r\nC7-2\r\nU4-B2\r\nR11-2\r\n)\r\n"
+            "(\r\nCFG_DONE\r\nU4-H8\r\nR11-1\r\n)\r\n"
+        )
+        doc = build_design(parse_protel(golden), "GOLD", "A", "0" * 64)
+        mapping = design_from_dict(doc).net_of_pin
+        self.assertEqual(mapping, {("C7", "1"): "NetC7_1", ("U4", "A1"): "NetC7_1", ("C7", "2"): "GND",
+                                   ("U4", "B2"): "GND", ("R11", "2"): "GND", ("U4", "H8"): "CFG_DONE",
+                                   ("R11", "1"): "CFG_DONE"})
+        self.assertEqual(design_from_dict(doc).components["C7"].value, "100nF 50V X7R")
+        self.assertEqual([p.number for p in design_from_dict(doc).components["U4"].pins], ["A1", "B2", "H8"])
+
+
+# --------------------------------------------------------------------------- command line, end to end
+
+
+class CommandLine(Base):
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli_main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _report_dir(self, out: str) -> Path:
+        match = re.search(r"^report: (.+)$", out, re.M)
+        self.assertIsNotNone(match, out)
+        return Path(match.group(1).strip())
+
+    def _altium(self, design=None, bom_rows=None, config=None, report_design=None):
+        """Raw Altium exports, a parsed design, records and run arguments."""
+        ws = self.ws
+        d = design or pilot_design()
+        netlist = ws.root / "PILOT.NET"
+        netlist.write_bytes(protel_text(d).encode("utf-8"))
+        pins = ws.write_csv("pins.csv", PIN_HEADER, pin_rows(d))
+        design_path = ws.root / "design.json"
+        code, out, err = self._run(["parse-altium", "--netlist", str(netlist), "--name", "PILOT-1", "--revision", "B",
+                                    "--pins", str(pins), "--pins-complete-asserted-by", "A. Engineer", "--no-erc-means-nc",
+                                    "--out", str(design_path)])
+        self.assertEqual(code, 0, err)
+        bom = ws.write_csv("bom.csv", BOM_HEADER, bom_rows or pilot_bom_rows())
+        conn = ws.write_csv("conn.csv", ["RefDes", "Pin", "Net"], connectivity_rows(report_design or d))
+        cfg = ws.write_json("config.json", config or ALTIUM_CONFIG)
+        export = ws.write_json("export.json", {
+            "snapshot_id": "SNAP-7", "design_revision": "B", "ecad_tool": "Altium Designer", "ecad_tool_version": "x",
+            "exported_at": "2026-11-16T14:00:00+00:00",
+            "files": {"netlist": sha256_file(netlist), "pin_attributes": sha256_file(pins), "bom:BASE": sha256_file(bom),
+                      "connectivity_report": sha256_file(conn)},
+        })
+        base = ws.write_json("baseline.json", {"snapshot_id": "SNAP-7", "design_revision": "B",
+                                                "released_at": "2026-11-16T13:00:00+00:00"})
+        args = ["--design", str(design_path), "--netlist", str(netlist), "--pins", str(pins), "--bom", f"BASE={bom}",
+                "--connectivity", str(conn), "--config", str(cfg), "--register", str(ws.root / "findings.json")]
+        traced = ["--export-record", str(export), "--baseline", str(base)]
+        return args, traced, design_path, pins
+
+    def test_traced_altium_run_is_reproducible_and_honest_about_ports(self):
+        args, traced, _, _ = self._altium()
+        code, out, err = self._run(["run", *args, *traced, "--out", str(self.ws.root / "runs")])
+        self.assertEqual(code, 2, out + err)  # INCOMPLETE: R-PORT-001 unsupported for Altium
+        self.assertIn("R-PORT-001 (unsupported)", out)
+        first = self._report_dir(out)
+        code2, out2, _ = self._run(["run", *args, *traced, "--out", str(self.ws.root / "runs")])
+        second = self._report_dir(out2)
+        self.assertNotEqual(first, second)
+        r1 = json.loads((first / "report.json").read_text(encoding="utf-8"))
+        r2 = json.loads((second / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(r1["rules"], r2["rules"])
+        self.assertEqual(r1["manifest"]["content_id"], r2["manifest"]["content_id"])
+        self.assertTrue(r1["manifest"]["baseline"]["traced"])
+        self.assertTrue(r1["not_checked_by_this_tool"])  # default coverage matrix applied
+        markdown = (first / "report.md").read_text(encoding="utf-8")
+        self.assertIn("Design capabilities", markdown)
+        self.assertIn("## Exempted by configuration (0)", markdown)
+        self.assertEqual(r1["manifest"]["tool_version"], "0.11.0")
+        self.assertEqual(r1["manifest"]["code_sha256"], code_sha256())
+        self.assertRegex(r1["manifest"]["code_sha256"], r"^[0-9a-f]{64}$")
+        self.assertIn("## Declarations this result rests on", markdown)
+        self.assertIn("| +3V3 | U1 | read from the source's supply pins | all | LDO U1 output |", markdown)
+        self.assertIn("| pin J1.3 | nothing (unconditional) | UART RX driven by the host |", markdown)
+        self.assertIn("variants only (approved by A. Engineer)", markdown)
+        self.assertEqual([r["net"] for r in r1["declarations"]["supply_nets"]], ["+3V3", "GND", "VIN"])
+
+    def test_edited_design_file_is_refused(self):
+        args, traced, design_path, _ = self._altium()
+        doc = json.loads(design_path.read_text(encoding="utf-8"))
+        for comp in doc["components"]:
+            if comp["refdes"] == "U2":
+                comp["pins"][2]["type"] = "output"  # RESET_N input edited to an output
+        design_path.write_text(json.dumps(doc, indent=1), encoding="utf-8")
+        code, _, err = self._run(["run", *args, *traced, "--out", str(self.ws.root / "runs")])
+        self.assertEqual(code, 3)
+        self.assertIn("differs from re-derivation", err)
+
+    def test_pin_file_changed_after_export_is_refused(self):
+        args, traced, _, pins = self._altium()
+        pins.write_text(pins.read_text(encoding="utf-8").replace(",Input,", ",I/O,", 1), encoding="utf-8")
+        code, _, err = self._run(["run", *args, *traced, "--out", str(self.ws.root / "runs")])
+        self.assertEqual(code, 3)
+        self.assertIn("cannot run", err)
+
+    def test_untraced_run_never_closes_findings_in_the_authoritative_register(self):
+        bad_rows = pilot_bom_rows()
+        bad_rows[5][2] = "1k"
+        args, traced, _, _ = self._altium(bom_rows=bad_rows)
+        code, _, _ = self._run(["run", *args, *traced, "--out", str(self.ws.root / "runs")])
+        self.assertEqual(code, 1)
+        register_path = self.ws.root / "findings.json"
+        before = register_path.read_text(encoding="utf-8")
+        fixed = self.ws.write_csv("bom.csv", BOM_HEADER, pilot_bom_rows())
+        code, out, _ = self._run(["run", *args, "--allow-untraced", "--out", str(self.ws.root / "runs")])
+        self.assertEqual(code, 2)
+        self.assertEqual(register_path.read_text(encoding="utf-8"), before)  # authoritative register untouched
+        run_dir = self._report_dir(out)
+        exploratory = json.loads((run_dir / "register.exploratory.json").read_text(encoding="utf-8"))
+        self.assertTrue(any(f["lifecycle"] == "verified_closed" for f in exploratory["findings"]))
+        self.assertTrue(fixed.exists())
+
+    def test_failed_invocation_writes_no_report(self):
+        args, _, _, _ = self._altium()
+        code, out, err = self._run(["run", *args, "--out", str(self.ws.root / "runs")])  # no records, no flag
+        self.assertEqual(code, 3)
+        self.assertIn("no report written", err)
+        self.assertFalse((self.ws.root / "runs").exists())
+
+    def test_malformed_register_and_coverage_are_input_errors(self):
+        args, traced, _, _ = self._altium()
+        (self.ws.root / "findings.json").write_text("{ broken", encoding="utf-8")
+        code, _, err = self._run(["run", *args, *traced, "--out", str(self.ws.root / "runs")])
+        self.assertEqual(code, 3)
+        self.assertIn("findings register", err)
+        (self.ws.root / "findings.json").unlink()
+        empty = self.ws.root / "matrix.csv"
+        empty.write_text((SKILL_ROOT / "references" / "coverage_matrix.csv").read_text(encoding="utf-8").splitlines()[0] + "\n",
+                         encoding="utf-8")
+        code, _, err = self._run(["run", *args, *traced, "--coverage", str(empty), "--out", str(self.ws.root / "runs")])
+        self.assertEqual(code, 3)
+        self.assertIn("no rows", err)
+
+    def test_decision_commands(self):
+        d = pilot_design()
+        move_node(d, "R1.2", "RST_N")
+        args, traced, _, _ = self._altium(design=d)
+        code, out, _ = self._run(["run", *args, *traced, "--out", str(self.ws.root / "runs")])
+        self.assertEqual(code, 1)
+        self.assertIn("AUTOMATED CHECKS FAILED", out)
+        register = str(self.ws.root / "findings.json")
+        code, _, err = self._run(["decide", "--register", register, "--design-name", "PILOT-1", "F-001",
+                                  "--disposition", "accept", "--by", "A. Engineer"])
+        self.assertEqual(code, 3)
+        self.assertIn("rationale", err)
+        code, out, _ = self._run(["decide", "--register", register, "--design-name", "PILOT-1", "F-001",
+                                  "--disposition", "fix", "--by", "A. Engineer", "--reference", "ECO-12"])
+        self.assertEqual(code, 0, out)
+
+    def test_hand_written_design_cannot_be_traced(self):
+        ws = self.ws
+        design = ws.write_json("hand.json", pilot_design())
+        code, _, err = self._run(["run", "--design", str(design), "--out", str(ws.root / "runs")])
+        self.assertEqual(code, 3)
+        self.assertIn("no derivation record", err)
+        bom = ws.write_csv("bom.csv", BOM_HEADER, pilot_bom_rows())
+        code, out, _ = self._run(["run", "--design", str(design), "--bom", f"BASE={bom}", "--allow-untraced",
+                                  "--out", str(ws.root / "runs")])
+        self.assertEqual(code, 2)
+        self.assertIn("INCOMPLETE", out)
+
+    def test_list_rules_and_check_coverage(self):
+        code, out, _ = self._run(["list-rules"])
+        self.assertEqual(code, 0)
+        self.assertEqual(sum(1 for line in out.splitlines() if line.startswith("R-")), 17)
+        code, out, _ = self._run(["check-coverage"])
+        self.assertEqual(code, 0, out)
+
+
+# --------------------------------------------------------------------------- EDIF as the independent report (first real export)
+
+
+def _edif_name(name: str) -> str:
+    """Write a name the way Altium's EDIF export does: a bare identifier, or a rename when it is not one."""
+    ident = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    if ident[:1].isdigit() or ident[:1] == "_":
+        ident = "&" + ident
+    return ident if ident == name else f'(rename {ident} "{name}")'
+
+
+def _edif_id(name: str) -> str:
+    written = _edif_name(name)
+    return written.split()[1] if written.startswith("(rename") else written
+
+
+def edif_text(design: dict, extra_pins: dict[str, tuple[str, ...]] | None = None, repeat_cells: tuple[str, ...] = (),
+              tail: tuple[str, ...] | None = None, properties: dict[str, dict[str, str]] | None = None) -> str:
+    """An Altium-style EDIF-for-PCB netlist of a design: one library cell per part, one flattened sheet."""
+    extra_pins = extra_pins or {}
+    lines = ["(edif PILOT_PrjPcb", "  (edifVersion 2 0 0)", "  (edifLevel 0)", "  (keywordMap", "     (keywordLevel 0)",
+             "  )", "  (status", "    (written", "      (timeStamp 2026 11 30 11 3 40)",
+             '      (program "Altium Designer - EDIF For PCB"', '        (version "1.0.0")', "      )",
+             '      (author "EDIF For PCB")', "    )", "  )", "", "  (library COMPONENT_LIB", "    (edifLevel 0)",
+             "    (technology", "      (numberDefinition", "        (scale  1  1  (unit  distance))", "      )", "    )"]
+
+    def cell(comp: dict) -> list[str]:
+        out = [f"    (cell {_edif_name('CELL-' + comp['refdes'])}", "      (cellType GENERIC)", "      (view netListView",
+               "        (viewType NETLIST)", "        (interface"]
+        for pin in [p["number"] for p in comp["pins"]] + list(extra_pins.get(comp["refdes"], ())):
+            out.append(f"          (port {_edif_name(pin)} (direction INOUT))")
+        return out + ["        )", "      )", "    )"]
+
+    for comp in design["components"]:
+        lines += cell(comp)
+        if comp["refdes"] in repeat_cells:
+            lines += cell(comp)  # Altium writes the same cell more than once
+    lines += ["  )", "  (library SHEET_LIB", "    (edifLevel 0)", "    (technology", "      (numberDefinition",
+              "        (scale  1  1  (unit  distance))", "      )", "    )", "    (cell Top_SchDoc",
+              "      (cellType generic)", "      (view netListView", "        (viewType netlist)", "        (interface",
+              "        )", "        (contents"]
+    for comp in design["components"]:
+        lines += [f"          (Instance {_edif_name(comp['refdes'])}", "            (viewRef NetlistView",
+                  f"              (cellRef {_edif_id('CELL-' + comp['refdes'])}", "                (LibraryRef COMPONENT_LIB)",
+                  "              )", "            )",
+                  f'            (Property Comment (String "{comp.get("value") or ""}" ))']
+        # Altium does not escape the inch mark; the file is not valid EDIF.
+        props = {"Component Kind": "Standard", "Lead Spacing": '0.394" (10.00mm)',
+                 "Description": 'Header 2 position 0.098" (2.50mm)', "UniqueId": "\\ABCDEFGH",
+                 **((properties or {}).get(comp["refdes"], {}))}
+        for prop, value in props.items():
+            ident = re.sub(r"[^A-Za-z0-9_]", "_", prop)
+            name = prop if ident == prop else f'(rename {ident} "{prop}")'
+            lines.append(f'            (Property {name} (String "{value}" ))')
+        lines += ["          )"]
+    for net in design["nets"]:
+        lines += [f"          (Net {_edif_name(net['name'])}", "            (Joined "]
+        lines += [f"                (PortRef {_edif_id(node['pin'])} (InstanceRef {_edif_id(node['refdes'])}))"
+                  for node in net["nodes"]]
+        lines += ["            )", "          )"]
+    lines += list(tail if tail is not None else (
+        "       )", "     )", "   )", "  )", "  (design PILOT_PrjPcb", "    (cellRef Top_SchDoc",
+        "      (libraryRef SHEET_LIB)", "    )", "  )", ")"))
+    return "\n".join(lines) + "\n"
+
+
+class EdifReport(Base):
+    REGEX = config_from_dict(PILOT_CONFIG).report_ignore_net_regex
+
+    def _write(self, text: str, name: str = "PILOT.EDF") -> Path:
+        path = self.ws.root / name
+        path.write_bytes(text.encode("cp1252"))
+        return path
+
+    def _inputs(self, design: dict, report) -> ReviewInputs:
+        inputs = build_inputs(self.ws, design, report_rows=None)
+        return ReviewInputs(inputs.design, inputs.boms, report, inputs.config)
+
+    def test_edif_netlist_reconciles_with_the_parsed_design(self):
+        d = pilot_design()
+        path = self._write(edif_text(d, repeat_cells=("R1", "U2")))
+        report = load_connectivity(path, self.REGEX)
+        self.assertEqual(len(report.entries), sum(len(n["nodes"]) for n in d["nets"]))
+        self.assertEqual(report.issues, ())
+        # Names that are not EDIF identifiers come back as written in the schematic.
+        self.assertEqual(set(report.nets), {n["name"] for n in d["nets"]})
+        self.assertIn(("U2", "10"), report.nets["USB_DN"])
+        run = run_one("R-VAL-001", self._inputs(d, report))
+        self.assertEqual(run.outcome, Outcome.PASS)
+        self.assertEqual((failed_subjects(run), indeterminate_subjects(run)), (set(), set()))
+
+    def test_edif_netlist_that_disagrees_fails(self):
+        d = pilot_design()
+        moved = pilot_design()
+        move_node(moved, "U3.3", "I2C_SCL")  # the second export has SDA and SCL shorted at U3
+        run = run_one("R-VAL-001", self._inputs(d, load_connectivity(self._write(edif_text(moved)), self.REGEX)))
+        self.assertEqual(run.outcome, Outcome.FAIL)
+        self.assertIn("net:I2C_SDA", failed_subjects(run))
+        self.assertIn("reportnet:I2C_SCL", failed_subjects(run))
+        # A pin the second export leaves off every net is a failure too, and its net is not judged.
+        dropped = pilot_design()
+        dropped["nets"][7]["nodes"] = [n for n in dropped["nets"][7]["nodes"] if n["refdes"] != "U2"]
+        run = run_one("R-VAL-001", self._inputs(d, load_connectivity(self._write(edif_text(dropped), "b.edf"), self.REGEX)))
+        self.assertEqual(failed_subjects(run), {"pin:U2.6"})
+        self.assertIn("net:UART_RX", indeterminate_subjects(run))
+
+    def test_identifiers_match_without_regard_to_case_and_designators_are_upper_case(self):
+        text = edif_text(pilot_design()).replace("(PortRef &1 (InstanceRef U1))", "(PortRef &1 (InstanceRef u1))")
+        text = text.replace("(Instance MH1", "(Instance mh1")
+        netlist = parse_altium_edif(text)
+        self.assertIn("MH1", netlist.instances)
+        self.assertIn(("U1", "1"), dict((name, nodes) for name, nodes, _ in netlist.nets)["VIN"])
+        self.assertEqual(netlist.instances["U1"].first("Comment"), "LDO3V3")
+        self.assertEqual(netlist.instances["U1"].first("Lead Spacing"), '0.394" (10.00mm)')
+        self.assertEqual(netlist.instances["U1"].first("Description"), 'Header 2 position 0.098" (2.50mm)')
+        self.assertIsNone(netlist.instances["FID1"].first("Comment"))
+
+    def test_pins_no_net_joins_are_listed(self):
+        netlist = parse_altium_edif(edif_text(pilot_design(), extra_pins={"U1": ("5", "EP")}))
+        self.assertEqual(netlist.pins["U1"], ("1", "2", "3", "4", "5", "EP"))
+        # U2.7 and MH1.1 are unconnected in the fixture itself.
+        self.assertEqual(sorted(netlist.unconnected_pins()), [("MH1", "1"), ("U1", "5"), ("U1", "EP"), ("U2", "7")])
+
+    def test_anything_not_understood_stops_the_read(self):
+        good = edif_text(pilot_design())
+        cases = {
+            "not a line this reader knows": good.replace("            (Joined \n", "            (Joined \n(criticality 3)\n", 1),
+            "never closed": edif_text(pilot_design(), tail=("       )", "     )")),
+            "no design block": edif_text(pilot_design(), tail=("       )", "     )", "   )", "  )", ")")),
+            "which its cell 'CELL-U1' does not list": good.replace("(PortRef &4 (InstanceRef U1))", "(PortRef &9 (InstanceRef U1))"),
+            "an instance that is not defined": good.replace("(PortRef &4 (InstanceRef U1))", "(PortRef &4 (InstanceRef U9))"),
+            "designator R1 appears twice": good.replace("(Instance R2", "(Instance (rename R2 \"R1\")"),
+            "property outside a component instance": good.replace("          (Net VIN", '          (Property X (String "y" ))\n          (Net VIN'),
+            "net identifier 'vin' is used twice": good.replace("(Net GND", "(Net VIN"),
+            "net 'VIN' appears twice": good.replace("(Net GND", '(Net (rename VIN_AGAIN "VIN")'),
+            "refers to a cell that is not defined": good.replace("(cellRef CELL_U3", "(cellRef CELL_U99"),
+            "property line not in the expected form": good.replace('(Property Comment (String "MCU" ))', '(Property Comment (String "MCU'),
+        }
+        for expected, text in cases.items():
+            with self.assertRaises(EdifError, msg=expected) as caught:
+                parse_altium_edif(text)
+            self.assertIn(expected, str(caught.exception), expected)
+        # Through the report loader the refusal is a bad-input error, never a partial report.
+        with self.assertRaises(ConnectivityReportError):
+            load_connectivity(self._write(cases["never closed"]), self.REGEX)
+
+    def test_repeated_cell_is_accepted_only_when_identical(self):
+        d = pilot_design()
+        same = edif_text(d, repeat_cells=("U1",))
+        self.assertEqual(parse_altium_edif(same).pins["U1"], ("1", "2", "3", "4"))
+        first = same.index("(cell (rename CELL_U1")
+        second = same.index("(cell (rename CELL_U1", first + 1)
+        different = same[:second] + same[second:].replace('(port (rename &4 "4") (direction INOUT))',
+                                                          '(port (rename &5 "5") (direction INOUT))', 1)
+        with self.assertRaises(EdifError) as caught:
+            parse_altium_edif(different)
+        self.assertIn("defined again with different pins", str(caught.exception))
+
+    def test_hierarchical_netlist_is_refused(self):
+        text = edif_text(pilot_design())
+        sheet = ("    (cell Second_SchDoc\n      (cellType generic)\n      (view netListView\n        (viewType netlist)\n"
+                 "        (interface\n        )\n        (contents\n        )\n      )\n    )\n")
+        marker = "    (cell Top_SchDoc\n"
+        with self.assertRaises(EdifError) as caught:
+            parse_altium_edif(text.replace(marker, sheet + marker))
+        self.assertIn("hierarchical EDIF netlist is not supported", str(caught.exception))
+
+    def test_pin_on_two_edif_nets_is_indeterminate(self):
+        d = pilot_design()
+        text = edif_text(d).replace("(PortRef &2 (InstanceRef R1))",
+                                    "(PortRef &2 (InstanceRef R1))\n                (PortRef &6 (InstanceRef U2))")
+        report = load_connectivity(self._write(text), self.REGEX)
+        self.assertEqual(report.conflicted, frozenset({("U2", "6")}))
+        run = run_one("R-VAL-001", self._inputs(d, report))
+        self.assertIn("pin:U2.6", indeterminate_subjects(run))
+        self.assertNotEqual(run.outcome, Outcome.PASS)
+
+    def test_reader_shares_no_code_with_the_netlist_parser(self):
+        def imported(module: str) -> set[str]:
+            tree = ast.parse((SCRIPTS / "hwreview" / module).read_text(encoding="utf-8"))
+            names: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    names.add("." * node.level + (node.module or ""))
+            return names
+
+        # The EDIF reader uses the standard library only; the report loader adds the reader, never the parser.
+        self.assertEqual(imported("edif.py"), {"__future__", "dataclasses", "pathlib", "re"})
+        self.assertEqual({name for name in imported("independent.py") if name.startswith(".")}, {".edif"})
+
+    def test_command_line_takes_an_edif_report(self):
+        cli = CommandLine("test_list_rules_and_check_coverage")
+        cli.ws = self.ws
+        args, _traced, design_path, _ = cli._altium()
+        parsed = json.loads(design_path.read_text(encoding="utf-8"))
+        edf = self._write(edif_text(parsed))
+        args[args.index("--connectivity") + 1] = str(edf)
+        code, out, err = cli._run(["run", *args, "--allow-untraced", "--out", str(self.ws.root / "runs")])
+        self.assertEqual(code, 2, out + err)
+        report = json.loads((cli._report_dir(out) / "report.json").read_text(encoding="utf-8"))
+        val = next(r for r in report["rules"] if r["rule_id"] == "R-VAL-001")
+        self.assertEqual(val["outcome"], "pass")
+        self.assertIn("connectivity_report", {i["role"] for i in report["manifest"]["inputs"]})
+
+
+class BareNumbers(Base):
+    """Numbers written without a unit: values or all-digit part numbers (F-11, F-12)."""
+
+    def test_all_digit_part_numbers_compare_exactly(self):
+        # Reproductions from a real BOM: ten-digit part numbers within the 1e-6 value tolerance of each other.
+        for a, b in (("2002411732", "2002411733"), ("2002411732", "2002411123"), ("10", "10.5")):
+            self.assertFalse(values_match(a, b), (a, b))
+            self.assertEqual(compare_values(a, b).reason, "numbers differ")
+        # Positive controls: the same number, and a value written two ways.
+        for a, b in (("1053101110", "1053101110"), ("10", "10.0"), ("0.1", "0.10"), ("0", "0R"), ("100", "100R"),
+                     ("4700", "4.7k"), ("10000", "10k")):
+            self.assertTrue(values_match(a, b), (a, b))
+
+    def test_leading_zero_makes_digits_text(self):
+        for a, b in (("0430450227", "430450227"), ("0603", "603"), ("00", "0")):
+            self.assertFalse(values_match(a, b), (a, b))
+            self.assertIsNone(parse_value(a).number, a)
+        self.assertTrue(values_match("0430450227", "0430450227"))
+        self.assertTrue(values_match("0.47", "0.470"))  # a zero before the decimal point is a value
+        # A number a spreadsheet turned into scientific notation never agrees with the original.
+        self.assertFalse(values_match("8853522130151", "8.85352E+12"))
+
+    def test_value_rule_fails_on_a_part_number_that_lost_its_leading_zero(self):
+        d = pilot_design()
+        component(d, "J1")["value"] = "0430450227"
+        rows = [r if r[0] != "J1" else ["J1", "1", "430450227", *r[3:]] for r in pilot_bom_rows()]
+        run = run_one("R-BOM-003", build_inputs(self.ws, d, bom_rows=rows))
+        self.assertEqual(len(failed_subjects(run)), 1)
+        self.assertIn("J1", next(iter(failed_subjects(run))))
+        self.assertIn("'0430450227' but BOM BASE row 2 says '430450227'", run.failures[0].message)
+        # Positive control: the zero kept.
+        rows = [r if r[0] != "J1" else ["J1", "1", "0430450227", *r[3:]] for r in pilot_bom_rows()]
+        self.assertEqual(failed_subjects(run_one("R-BOM-003", build_inputs(self.ws, d, bom_rows=rows, tag="b"))), set())
+        # A neighbouring part number one digit away is a difference as well.
+        component(d, "J1")["value"] = "2002411732"
+        rows = [r if r[0] != "J1" else ["J1", "1", "2002411733", *r[3:]] for r in pilot_bom_rows()]
+        self.assertEqual(len(failed_subjects(run_one("R-BOM-003", build_inputs(self.ws, d, bom_rows=rows, tag="c")))), 1)
+
+
+# --------------------------------------------------------------------------- fitting read from BOMs that list fitted parts only
+
+ALTIUM_BOM_HEADER = ["Designator", "Quantity", "Value", "Footprint", "Manufacturer", "MPN"]  # no DNP or Fitted column
+FITTING = {"full_bom": "FULL", "declared_by": "A. Engineer", "reason": "Altium variant BOMs list fitted parts only"}
+
+
+def fitted_only_rows(*left_out: str) -> list[list[str]]:
+    """The pilot BOM as Altium writes a variant BOM: no DNP column, and the named parts simply absent.
+
+    R5, which the fixture's schematic marks not fitted, is never listed.
+    """
+    rows = []
+    for row in pilot_bom_rows():
+        refs = [r for r in re.split(r"[,\s]+", row[0].replace("C1-C2", "C1,C2")) if r and r not in ("R5", *left_out)]
+        if refs:
+            rows.append([", ".join(refs), str(len(refs)), *row[2:6]])
+    return rows
+
+
+class FittingFromBomPair(Base):
+    """Two BOMs with no DNP column: the design with no variation, and a variant listing fitted parts only."""
+
+    def _inputs(self, boms: dict[str, list[list[str]]], declared: bool = True, design: dict | None = None,
+                extra_config: dict | None = None) -> ReviewInputs:
+        config = dict(PILOT_CONFIG, **(extra_config or {}))
+        if declared:
+            config["fitting_from_boms"] = FITTING
+        config_obj = config_from_dict(config)
+        loaded = []
+        for name, rows in boms.items():
+            header = BOM_HEADER if rows and len(rows[0]) == len(BOM_HEADER) else ALTIUM_BOM_HEADER
+            path = self.ws.write_csv(f"bom_{name}_{len(list(self.ws.root.iterdir()))}.csv", header, rows)
+            loaded.append(load_bom_csv(path, name, config_obj.bom_columns, config_obj.dnp_in_value))
+        return ReviewInputs(design_from_dict(design or pilot_design()), tuple(loaded), None, config_obj)
+
+    def _pair(self, **kwargs) -> ReviewInputs:
+        return self._inputs({"FULL": fitted_only_rows(), "LITE": fitted_only_rows("R1")}, **kwargs)
+
+    def test_fitting_is_read_from_which_bom_lists_a_part(self):
+        full, lite = resolve_fitting(self._pair()).boms
+        self.assertTrue(full.dnp_known and lite.dnp_known)
+        self.assertEqual(dict(full.absent_not_fitted), {"R5": "marked not fitted in the schematic and listed on no BOM"})
+        self.assertEqual(dict(lite.absent_not_fitted), {"R1": "listed on full BOM FULL",
+                                                        "R5": "marked not fitted in the schematic and listed on no BOM"})
+        self.assertEqual((full.absent_unknown, lite.absent_unknown), (frozenset(), frozenset()))
+        self.assertIs(lite.dnp_state()["R1"], True)
+        self.assertIs(lite.dnp_state()["R6"], False)
+        self.assertNotIn("MH1", lite.dnp_state())  # a non-BOM prefix: its fitting is not read from the BOMs
+        # Without the declaration nothing is read from absence.
+        full, lite = resolve_fitting(self._pair(declared=False)).boms
+        self.assertFalse(full.dnp_known or lite.dnp_known)
+        self.assertIsNone(lite.dnp_state()["R6"])
+
+    def test_explained_absence_passes_with_a_note_and_only_under_the_declaration(self):
+        run = run_one("R-BOM-001", self._pair())
+        self.assertEqual(run.outcome, Outcome.PASS)
+        notes = {n.subject: n.message for n in run.notes}
+        self.assertEqual(set(notes), {"variant:FULL:refdes:R5", "variant:LITE:refdes:R1", "variant:LITE:refdes:R5"})
+        self.assertIn("inferred not fitted under the fitting_from_boms declaration (listed on full BOM FULL); not "
+                      "independently verified", notes["variant:LITE:refdes:R1"])
+        # Control: the same files without the declaration fail on exactly those three absences.
+        run = run_one("R-BOM-001", self._pair(declared=False))
+        self.assertEqual(failed_subjects(run), set(notes))
+
+    def test_unexplained_absence_still_fails_and_its_fitting_is_unknown(self):
+        # C3 is in the netlist, the schematic does not mark it, and no BOM lists it.
+        inputs = self._inputs({"FULL": fitted_only_rows("C3"), "LITE": fitted_only_rows("C3", "R1")})
+        self.assertEqual(failed_subjects(run_one("R-BOM-001", inputs)),
+                         {"variant:FULL:refdes:C3", "variant:LITE:refdes:C3"})
+        full, lite = resolve_fitting(inputs).boms
+        self.assertEqual((full.absent_unknown, lite.absent_unknown), (frozenset({"C3"}), frozenset({"C3"})))
+        self.assertIsNone(lite.dnp_state()["C3"])
+        run = run_one("R-VAR-001", inputs)
+        self.assertIn("variant:FULL:net:+3V3", indeterminate_subjects(run))  # never assumed fitted
+        self.assertNotEqual(run.outcome, Outcome.PASS)
+
+    def test_part_on_a_variant_bom_that_the_full_bom_lacks_fails(self):
+        inputs = self._inputs({"FULL": fitted_only_rows("C4"), "LITE": fitted_only_rows()})
+        run = run_one("R-BOM-001", inputs)
+        self.assertEqual(failed_subjects(run), {"variant:FULL:refdes:C4", "variant:LITE:refdes:C4"})
+        by_subject = {r.subject: r for r in run.failures}
+        self.assertIn("but not on the full BOM FULL", by_subject["variant:LITE:refdes:C4"].message)
+        self.assertEqual(by_subject["variant:LITE:refdes:C4"].context["problem"], "missing_from_full_bom")
+
+    def test_schematic_not_fitted_part_listed_on_the_full_bom_fails(self):
+        rows = fitted_only_rows() + [["R5", "1", "0R", "R_0402", "Yageo", "RC0402-0R"]]
+        inputs = self._inputs({"FULL": rows, "LITE": fitted_only_rows("R1")})
+        run = run_one("R-BOM-005", inputs)  # two BOMs: the declared full BOM is the one compared
+        self.assertEqual(failed_subjects(run), {"variant:FULL:refdes:R5"})
+        self.assertIn("schematic says DNP, BOM FULL", run.failures[0].message)
+        # Positive control: the pair as Altium writes it agrees with the schematic.
+        self.assertEqual(run_one("R-BOM-005", self._pair()).outcome, Outcome.PASS)
+        # Without the declaration two BOMs still need schematic_dnp_variant.
+        self.assertEqual(run_one("R-BOM-005", self._pair(declared=False)).outcome, Outcome.INDETERMINATE)
+
+    def test_variant_rules_run_on_the_fitting_read_from_the_pair(self):
+        inputs = self._pair()
+        single = run_one("R-VAR-001", inputs)
+        self.assertEqual(failed_subjects(single), {"variant:LITE:net:RESET_N"})
+        failure = single.failures[0]
+        self.assertIn("left with only U2.3 once R1 is not fitted", failure.message)
+        self.assertIn("R1 not listed: listed on full BOM FULL", [e.claim for e in failure.evidence])
+        self.assertEqual(failure.context["dnp_rows"], ["R1: not on BOM LITE; listed on full BOM FULL"])
+        driver = run_one("R-VAR-002", inputs)
+        self.assertEqual(failed_subjects(driver), {"variant:LITE:net:RESET_N"})
+        self.assertIn(EvidenceKind.BOM, {e.kind for e in driver.failures[0].evidence})
+        # Control: without the declaration the variant rules cannot run, and say what is missing.
+        undeclared = run_one("R-VAR-001", self._pair(declared=False))
+        self.assertEqual(undeclared.outcome, Outcome.INDETERMINATE)
+        self.assertIn("no fitting_from_boms declaration", undeclared.indeterminates[0].message)
+
+    def test_option_group_is_judged_from_the_pair(self):
+        # EN_SOURCE is exactly one of R5, R6. R5 is never fitted, so a variant without R6 has none.
+        inputs = self._inputs({"FULL": fitted_only_rows(), "NO_EN": fitted_only_rows("R6")})
+        run = run_one("R-VAR-003", inputs)
+        self.assertEqual(failed_subjects(run), {"variant:NO_EN:group:EN_SOURCE"})
+        failure = run.failures[0]
+        self.assertIn("0 fitted (none)", failure.message)
+        self.assertEqual(sorted(e.claim for e in failure.evidence if e.kind is EvidenceKind.BOM),
+                         ["R5 not listed: marked not fitted in the schematic and listed on no BOM",
+                          "R6 not listed: listed on full BOM FULL"])
+
+    def test_bom_that_states_fitting_itself_is_left_as_loaded(self):
+        inputs = self._inputs({"FULL": fitted_only_rows(), "BASE": pilot_bom_rows()})
+        before = inputs.boms[1]
+        full, base = resolve_fitting(inputs).boms
+        self.assertIs(base, before)  # it has a DNP column: nothing is derived for it
+        self.assertEqual(base.fitting_basis, "")
+        self.assertIs(base.dnp_state()["R5"], True)
+        self.assertTrue(full.fitting_basis.endswith("it is the full BOM"))
+        again = resolve_fitting(resolve_fitting(inputs))  # applying twice changes nothing
+        self.assertEqual(again.boms[0], full)
+
+    def test_declaration_is_validated(self):
+        for bad in ({"full_bom": "FULL"}, {"full_bom": "FULL", "declared_by": " ", "reason": "x"},
+                    {"full_bom": "FULL", "declared_by": "A", "reason": "x", "extra": 1}, "FULL"):
+            with self.assertRaises(ConfigError, msg=bad):
+                config_from_dict({"fitting_from_boms": bad})
+        config = config_from_dict({"fitting_from_boms": FITTING})
+        problems = validate_against_design(config, design_from_dict(pilot_design()), ["BASE", "LITE"])
+        self.assertEqual(problems, ["fitting_from_boms names full BOM 'FULL', which is not one of the BOMs supplied: BASE, LITE"])
+        self.assertEqual(validate_against_design(config, design_from_dict(pilot_design()), ["FULL", "LITE"]), [])
+
+    def test_declaration_is_part_of_what_a_waiver_rests_on(self):
+        declared, undeclared = self._pair(), self._pair(declared=False)
+        for rule_id in ("R-BOM-001", "R-BOM-005", "R-VAR-001", "R-VAR-002", "R-VAR-003"):
+            self.assertNotEqual(run_one(rule_id, declared).config_digest, run_one(rule_id, undeclared).config_digest, rule_id)
+        self.assertEqual(run_one("R-BOM-002", declared).config_digest, run_one("R-BOM-002", undeclared).config_digest)
+
+
+def protel2_kinds_text() -> str:
+    """A Protel netlist 2.0 in which every part carries Altium's Component Kind."""
+    def part(ref: str, footprint: str, comment: str, kind: str) -> list[str]:
+        return ["[", "DESIGNATOR", ref, "FOOTPRINT", footprint, "PARTTYPE", comment, "DESCRIPTION", "",
+                "Component Kind", kind, "", "*", "]"]
+    lines = ["PROTEL NETLIST 2.0",
+             *part("U7", "SOT23-5", "BUF", "Standard"), *part("R1", "RESC1608", "10k", "Standard"),
+             *part("R2", "RESC1608", "10k", "Standard"), *part("R9", "RESC1608", "0R", "Standard (No BOM)"),
+             *part("NT1", "NETTIE", "NetTie", "Net Tie (In BOM)"),
+             "(", "VCC", "U7-5 BUF-VCC Power", "R1-1 10k-1 Passive", "R2-1 10k-1 Passive", "NT1-1 NetTie-1 Passive", ")",
+             "(", "EN", "U7-1 BUF-EN Input", "R1-2 10k-2 Passive", "R9-1 0R-1 Passive", ")",
+             "(", "SEL", "U7-2 BUF-SEL Input", "R2-2 10k-2 Passive", "R9-2 0R-2 Passive", "NT1-2 NetTie-2 Passive", ")"]
+    return "\r\n".join(lines) + "\r\n"
+
+
+class AltiumNoBomKind(Base):
+    """Altium's component kind 'Standard (No BOM)', read as not fitted only under a declared convention."""
+
+    def _netlist(self, text: str | None = None) -> Path:
+        path = self.ws.root / "KINDS.NET"
+        path.write_bytes((text or protel2_kinds_text()).encode("cp1252"))
+        return path
+
+    def test_kind_is_read_as_fitting_only_when_the_convention_is_declared(self):
+        path = self._netlist()
+        plain = derive(path, "K", "A")
+        self.assertFalse(plain["capabilities"]["schematic_dnp"]["present"])
+        self.assertTrue(all("dnp" not in c for c in plain["components"]))
+        declared = derive(path, "K", "A", no_bom_means_not_fitted=True)
+        self.assertTrue(declared["capabilities"]["schematic_dnp"]["present"])
+        self.assertIn("by declared project convention", declared["capabilities"]["schematic_dnp"]["note"])
+        dnp = {c["refdes"]: c.get("dnp") for c in declared["components"]}
+        # A kind other than the two named is not interpreted: its fitting is not stated.
+        self.assertEqual(dnp, {"NT1": None, "R1": False, "R2": False, "R9": True, "U7": False})
+        self.assertIs(declared["derivation"]["options"]["no_bom_means_not_fitted"], True)
+        design_from_dict(declared)  # still a valid typed design
+        self.assertEqual(verify_derivation(declared, path, None), [])
+        self.assertNotEqual(verify_derivation(plain | {"components": declared["components"]}, path, None), [])
+
+    def test_convention_leaves_fitting_unstated_where_the_kind_is_not_known(self):
+        # The general Protel 2.0 fixture names a kind on U7 only: the others are unstated, and the note says so.
+        doc = build_design(parse_protel(protel2_text()), "K", "A", "0" * 64, no_bom_means_not_fitted=True)
+        self.assertEqual({c["refdes"]: c.get("dnp") for c in doc["components"]}, {"MH1": None, "R1": None, "U6": None, "U7": False})
+        self.assertIn("Fitting is not stated for 3 part(s)", doc["capabilities"]["schematic_dnp"]["note"])
+        no_kinds = protel2_text(u7_block=("DESIGNATOR", "U7", "FOOTPRINT", "TSSOP24", "PARTTYPE", "PCA9535APW,118",
+                                          "DESCRIPTION", "16-bit I2C expander", "", "*"))
+        with self.assertRaises(AltiumParseError) as caught:
+            build_design(parse_protel(no_kinds), "K", "A", "0" * 64, no_bom_means_not_fitted=True)
+        self.assertIn("no part in the netlist carries it", str(caught.exception))
+        original = parse_protel(protel_text(pilot_design()))
+        with self.assertRaises(AltiumParseError) as caught:
+            build_design(original, "K", "A", "0" * 64, no_bom_means_not_fitted=True)
+        self.assertIn("needs a Protel 2.0 netlist", str(caught.exception))
+
+    def test_command_line_run_with_a_bom_pair(self):
+        cli = CommandLine("test_list_rules_and_check_coverage")
+        cli.ws = self.ws
+        netlist, design_path = self._netlist(), self.ws.root / "design.json"
+        code, out, err = cli._run(["parse-altium", "--netlist", str(netlist), "--name", "K", "--revision", "A",
+                                   "--no-bom-means-not-fitted", "--out", str(design_path)])
+        self.assertEqual(code, 0, err)
+        self.assertIn("schematic_dnp", out.split("capabilities absent")[0])
+        header = ["Designator", "Quantity", "Value", "Footprint", "Manufacturer", "MPN"]
+        rows = [["U7", "1", "BUF", "SOT23-5", "TI", "BUF-1"], ["R1, R2", "2", "10k", "RESC1608", "Yageo", "RC-10K"],
+                ["NT1", "1", "NetTie", "NETTIE", "n/a", "NT"]]
+        full = self.ws.write_csv("full.csv", header, rows)
+        lite = self.ws.write_csv("lite.csv", header, [rows[0], ["R2", "1", "10k", "RESC1608", "Yageo", "RC-10K"], rows[2]])
+        cfg = self.ws.write_json("cfg.json", {"fitting_from_boms": FITTING, "option_groups": []})
+        code, out, err = cli._run(["run", "--design", str(design_path), "--netlist", str(netlist), "--bom", f"FULL={full}",
+                                   "--bom", f"LITE={lite}", "--config", str(cfg), "--allow-untraced",
+                                   "--out", str(self.ws.root / "runs")])
+        self.assertIn(code, (1, 2), out + err)
+        run_dir = cli._report_dir(out)
+        report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+        outcome = {r["rule_id"]: r["outcome"] for r in report["rules"]}
+        self.assertEqual(outcome["R-BOM-001"], "pass")
+        # NT1 is of a kind the convention does not interpret, so the schematic does not state its fitting:
+        # R-BOM-005 is indeterminate on it and on nothing else.
+        self.assertEqual(outcome["R-BOM-005"], "indeterminate")
+        dnp_rule = next(r for r in report["rules"] if r["rule_id"] == "R-BOM-005")
+        self.assertEqual([r["subject"] for r in dnp_rule["results"]], ["variant:FULL:refdes:NT1"])
+        self.assertEqual(outcome["R-VAR-001"], "fail")  # EN is left with only U7.1 in LITE: R1 and R9 are not fitted
+        markdown = (run_dir / "report.md").read_text(encoding="utf-8")
+        self.assertIn("**Fitting read from the BOMs:** the BOMs list fitted parts only, and FULL is the design", markdown)
+        self.assertIn("Declared by A. Engineer", markdown)
+        self.assertIn("BOM LITE lists fitted parts only (declared); compared with full BOM FULL. Inferred not fitted "
+                      "under the declaration, not independently verified (2): R1, R9. Fitting unknown (0): none", markdown)
+        self.assertIn("BOM FULL lists fitted parts only (declared); it is the full BOM. Inferred not fitted under the "
+                      "declaration, not independently verified (1): R9.", markdown)
+        # A declaration naming a BOM that was not supplied is refused before anything runs.
+        bad = self.ws.write_json("bad.json", {"fitting_from_boms": dict(FITTING, full_bom="BASE")})
+        code, _, err = cli._run(["run", "--design", str(design_path), "--netlist", str(netlist), "--bom", f"FULL={full}",
+                                 "--config", str(bad), "--allow-untraced", "--out", str(self.ws.root / "runs")])
+        self.assertEqual(code, 3)
+        self.assertIn("fitting_from_boms names full BOM 'BASE'", err)
+
+
+# --------------------------------------------------------------------------- 1B: ratings against declared operating conditions
+
+RAILS = {"declared_by": "A. Engineer", "rails": [
+    {"net": "VIN", "min_v": 9, "max_v": 36, "note": "vehicle supply"},
+    {"net": "GND", "min_v": 0, "max_v": 0},
+    {"net": "+3V3", "min_v": 3.2, "max_v": 3.4},
+]}
+POLICY = {"declared_by": "A. Engineer", "reference": "DER-001 rev A", "capacitor_voltage_ratio_max": 0.8}
+I2C = {"name": "SENSOR", "scl": ["I2C_SCL"], "sda": ["I2C_SDA"], "mode": "fast"}
+
+
+def buses(*entries) -> dict:
+    return {"declared_by": "A. Engineer", "buses": list(entries)}
+
+
+def rated_design(c1: str = "50V", r_pull: str = "4.7kR") -> dict:
+    """The pilot design with library parameters on its capacitors and resistors."""
+    d = pilot_design()
+    for ref, volts in (("C1", c1), ("C2", "6.3V"), ("C3", "6.3V"), ("C4", "6.3V")):
+        component(d, ref)["parameters"] = {"Voltage Rating": volts, "Capacitance": "10uF"}
+    for ref, ohms in (("R1", "10kR"), ("R2", r_pull), ("R3", r_pull), ("R4", "10kO"), ("R5", "0R"), ("R6", "0mR")):
+        component(d, ref)["parameters"] = {"Resistance": ohms}
+    return d
+
+
+def rated_config(**extra) -> dict:
+    return dict(PILOT_CONFIG, rail_voltages=RAILS, derating_policy=POLICY, i2c_buses=buses(I2C), **extra)
+
+
+class Ratings(Base):
+    def test_library_text_is_read_strictly(self):
+        for text, volts in (("100V", 100.0), ("100 V", 100.0), ("6.3V", 6.3), ("2 kV", 2000.0), ("450 V", 450.0), ("16VDC", 16.0)):
+            self.assertEqual(parse_volts(text), volts, text)
+        for text in ("100", "100VAC", "abc", "", "1e3V"):
+            self.assertIsNone(parse_volts(text), text)
+        for text, ohms in (("10kR", 1e4), ("10kO", 1e4), ("33R", 33.0), ("2.2Ohm", 2.2), ("0mR", 0.0), ("240KO", 240e3),
+                           ("1mR", 1e-3), ("4.7 kΩ", 4700.0), ("1MR", 1e6)):
+            self.assertAlmostEqual(parse_ohms(text), ohms, msg=text)
+        for text in ("10k", "4k7", "10", "ten ohms", ""):  # no unit, or a letter as the decimal point: not read
+            self.assertIsNone(parse_ohms(text), text)
+        value, why = read_parameter({"Voltage Rating": "50V", "Voltage": "25V"}, VOLTAGE_PARAMETERS, parse_volts)
+        self.assertIsNone(value)
+        self.assertIn("parameters disagree", why)
+        self.assertEqual(read_parameter({"Voltage Rating": "50V", "Voltage": "50 V"}, VOLTAGE_PARAMETERS, parse_volts)[0], 50.0)
+        self.assertIn("no ", read_parameter({}, VOLTAGE_PARAMETERS, parse_volts)[1])
+
+    def test_capacitor_above_its_rating_and_above_the_policy_limit(self):
+        over = run_one("R-DER-001", build_inputs(self.ws, rated_design("25V"), config=rated_config()))
+        self.assertEqual(failed_subjects(over), {"refdes:C1"})
+        self.assertIs(over.failures[0].severity, Severity.HIGH)
+        self.assertIn("up to 36 V across a 25 V capacitor, 144% of rating (above the rating)", over.failures[0].message)
+        derated = run_one("R-DER-001", build_inputs(self.ws, rated_design("40V"), config=rated_config(), tag="b"))
+        self.assertEqual(failed_subjects(derated), {"refdes:C1"})
+        self.assertIs(derated.failures[0].severity, Severity.MEDIUM)
+        self.assertIn("90% of rating (policy limit 80%)", derated.failures[0].message)
+        self.assertEqual({e.kind for e in derated.failures[0].evidence}, {EvidenceKind.NETLIST, EvidenceKind.CONFIG})
+        self.assertIn("Voltage Rating = '40V'", derated.failures[0].evidence[0].claim)
+        # Positive control: 36 V on a 50 V part is 72%, inside the limit; the 3.4 V rail on 6.3 V parts is 54%.
+        ok = run_one("R-DER-001", build_inputs(self.ws, rated_design("50V"), config=rated_config(), tag="c"))
+        self.assertEqual(ok.outcome, Outcome.PASS)
+        self.assertEqual(ok.evaluated, frozenset({"refdes:C1", "refdes:C2", "refdes:C3", "refdes:C4"}))
+
+    def test_nothing_is_assumed_about_voltage_rating_or_policy(self):
+        d = rated_design()
+        for missing in ("rail_voltages", "derating_policy"):
+            cfg = rated_config()
+            del cfg[missing]
+            run = run_one("R-DER-001", build_inputs(self.ws, d, config=cfg, tag=missing))
+            self.assertEqual(run.outcome, Outcome.INDETERMINATE)
+            self.assertIn(f"{missing} not declared", run.reason)
+        # A capacitor on a net of undeclared voltage is not judged, and the net is named.
+        d = rated_design()
+        add_part(d, "C9", passive2())
+        component(d, "C9")["parameters"] = {"Voltage Rating": "6.3V"}
+        next(n for n in d["nets"] if n["name"] == "RESET_N")["nodes"].append({"refdes": "C9", "pin": "1"})
+        next(n for n in d["nets"] if n["name"] == "GND")["nodes"].append({"refdes": "C9", "pin": "2"})
+        run = run_one("R-DER-001", build_inputs(self.ws, d, config=rated_config(), tag="n"))
+        self.assertEqual(indeterminate_subjects(run), {"net:RESET_N"})
+        self.assertIn("capacitors not judged: C9", run.indeterminates[0].message)
+        self.assertNotIn("refdes:C9", run.evaluated)
+        self.assertNotEqual(run.outcome, Outcome.PASS)
+        # A rating that is missing, unreadable or stated twice differently is indeterminate, never passed.
+        for parameters, expected in (({}, "no 'Voltage Rating (DC)'"), ({"Voltage Rating": "fifty"}, "cannot read"),
+                                     ({"Voltage Rating": "50V", "Voltage Rating (DC)": "100V"}, "parameters disagree")):
+            d = rated_design()
+            component(d, "C1")["parameters"] = parameters
+            run = run_one("R-DER-001", build_inputs(self.ws, d, config=rated_config(), tag="r"))
+            self.assertEqual(indeterminate_subjects(run), {"refdes:C1"}, parameters)
+            self.assertIn(expected, run.indeterminates[0].message)
+        # Without the library parameters in the export the rule is refused, not run on nothing.
+        d = rated_design()
+        d["capabilities"]["component_parameters"] = {"present": False, "note": "not exported"}
+        self.assertEqual(run_one("R-DER-001", build_inputs(self.ws, d, config=rated_config(), tag="u")).outcome, Outcome.UNSUPPORTED)
+
+    def test_stress_uses_both_ends_of_both_ranges(self):
+        d = rated_design()
+        add_part(d, "C9", passive2())
+        component(d, "C9")["parameters"] = {"Voltage Rating": "25V"}
+        add_net(d, "POS", "C9.1", "J1.1")
+        add_net(d, "NEG", "C9.2", "J1.2")
+        d["nets"] = [n for n in d["nets"] if n["name"] not in ("VIN", "GND")] + [
+            {"name": "VIN", "kind": "power", "nodes": [{"refdes": "U1", "pin": "1"}, {"refdes": "C1", "pin": "1"}, {"refdes": "R6", "pin": "1"}]},
+            {"name": "GND", "kind": "ground", "nodes": [n for n in pilot_design()["nets"][1]["nodes"] if n != {"refdes": "J1", "pin": "2"}]}]
+        cfg = rated_config()
+        cfg["rail_voltages"] = dict(RAILS, rails=RAILS["rails"] + [{"net": "POS", "min_v": 11, "max_v": 13},
+                                                                    {"net": "NEG", "min_v": -13, "max_v": -11}])
+        run = run_one("R-DER-001", build_inputs(self.ws, d, config=cfg))
+        self.assertIn("refdes:C9", failed_subjects(run))
+        self.assertEqual(next(r for r in run.failures if r.subject == "refdes:C9").context["stress_v"], 26.0)
+
+    def _bus(self, design=None, bom_rows=None, tag="", **bus) -> object:
+        cfg = rated_config()
+        cfg["i2c_buses"] = buses(dict(I2C, **bus))
+        return run_one("R-I2C-001", build_inputs(self.ws, design or rated_design(), bom_rows, cfg, tag=tag))
+
+    def test_pull_up_against_rise_time_and_sink_current(self):
+        # 4.7 k to a 3.4 V rail in fast mode: strong enough to sink (minimum 1 k), and good for 75 pF.
+        unknown = self._bus()
+        self.assertEqual(unknown.outcome, Outcome.INDETERMINATE)
+        self.assertEqual(indeterminate_subjects(unknown), {"variant:BASE:bus:SENSOR:SCL", "variant:BASE:bus:SENSOR:SDA"})
+        self.assertIn("pull-up is 4.7 k (R3)", unknown.indeterminates[0].message)
+        self.assertIn("up to 75 pF; the bus capacitance is not declared", unknown.indeterminates[0].message)
+        self.assertEqual(self._bus(capacitance_pf=50, tag="a").outcome, Outcome.PASS)
+        weak = self._bus(capacitance_pf=200, tag="b")
+        self.assertEqual(failed_subjects(weak), {"variant:BASE:bus:SENSOR:SCL", "variant:BASE:bus:SENSOR:SDA"})
+        self.assertIn("at 200 pF, fast mode needs 1.77 k or less to meet the 300 ns rise time", weak.failures[0].message)
+        self.assertEqual(self._bus(capacitance_pf=200, mode="standard", tag="c").outcome, Outcome.PASS)  # 1000 ns allows 5.9 k
+        strong = self._bus(rated_design(r_pull="470R"), capacitance_pf=50, tag="d")
+        self.assertEqual(len(failed_subjects(strong)), 2)
+        self.assertIn("pull-up is 470 ohm (R3); fast mode needs at least 1 k", strong.failures[0].message)
+        self.assertEqual(self._bus(rated_design(r_pull="470R"), capacitance_pf=50, mode="fast_plus", tag="e").outcome,
+                         Outcome.PASS)  # 20 mA sink allows 150 ohm
+
+    def test_pull_ups_in_parallel_and_series_resistors_inside_the_line(self):
+        d = rated_design()
+        add_part(d, "R7", passive2())
+        component(d, "R7")["parameters"] = {"Resistance": "10kR"}
+        add_part(d, "R8", passive2())
+        component(d, "R8")["parameters"] = {"Resistance": "33R"}
+        next(n for n in d["nets"] if n["name"] == "+3V3")["nodes"].append({"refdes": "R7", "pin": "1"})
+        add_net(d, "SDA_B", "R7.2", "R8.2")  # a second segment of SDA behind a 33 ohm series resistor
+        next(n for n in d["nets"] if n["name"] == "I2C_SDA")["nodes"].append({"refdes": "R8", "pin": "1"})
+        rows = pilot_bom_rows() + [["R7", "1", "10k", "R_0402", "Yageo", "RC-10K", ""], ["R8", "1", "33R", "R_0402", "Yageo", "RC-33R", ""]]
+        run = self._bus(d, rows, sda=["I2C_SDA", "SDA_B"])
+        sda = next(r for r in run.indeterminates if r.subject.endswith(":SDA"))
+        self.assertEqual(sda.context["pullups"], ["R2", "R7"])  # R8 joins the two segments and is not a pull-up
+        self.assertAlmostEqual(sda.context["r_effective_ohm"], 1 / (1 / 4700 + 1 / 10000), places=2)
+        # Declared as one segment only, the series resistor's far side is not on the line, and R8 is not a rail pull-up.
+        alone = self._bus(d, rows, tag="b")
+        self.assertEqual(next(r for r in alone.indeterminates if r.subject.endswith(":SDA")).context["pullups"], ["R2"])
+
+    def test_pull_up_not_fitted_in_a_variant(self):
+        rows = [r for r in pilot_bom_rows() if not r[0].startswith("R2")]
+        rows += [["R2", "1", "4.7k", "R_0402", "Yageo", "RC0402-4K7", ""], ["R3", "1", "4.7k", "R_0402", "Yageo", "RC0402-4K7", "DNP"]]
+        run = self._bus(bom_rows=rows, capacitance_pf=50)
+        self.assertEqual(failed_subjects(run), {"variant:BASE:bus:SENSOR:SCL"})
+        failure = run.failures[0]
+        self.assertIs(failure.severity, Severity.HIGH)
+        self.assertIn("has no pull-up fitted (R3 not fitted)", failure.message)
+        self.assertIn(EvidenceKind.BOM, {e.kind for e in failure.evidence})
+        # A pull-up whose resistance the library does not state is indeterminate, never ignored.
+        unread = self._bus(rated_design(r_pull="4k7"), capacitance_pf=50, tag="u")
+        self.assertEqual(len(indeterminate_subjects(unread)), 2)
+        self.assertIn("resistance not established for R3 (cannot read Resistance = '4k7')", unread.indeterminates[0].message)
+
+    def test_device_cut_off_by_an_unfitted_series_resistor(self):
+        # U3's SDA pin sits behind a 33 ohm series resistor R8; the pull-up R2 is on the MCU side.
+        d = rated_design()
+        add_part(d, "R8", passive2())
+        component(d, "R8")["parameters"] = {"Resistance": "0R"}
+        sda = next(n for n in d["nets"] if n["name"] == "I2C_SDA")
+        sda["nodes"] = [n for n in sda["nodes"] if n["refdes"] != "U3"] + [{"refdes": "R8", "pin": "1"}]
+        add_net(d, "SDA_B", "R8.2", "U3.3")
+        base = [r for r in pilot_bom_rows()]
+        fitted = self._bus(d, base + [["R8", "1", "33R", "R_0402", "Yageo", "RC-33R", ""]], sda=["I2C_SDA", "SDA_B"],
+                           capacitance_pf=50)
+        self.assertEqual(fitted.outcome, Outcome.PASS)  # one segment: R2 pulls both nets up
+        cut = self._bus(d, base + [["R8", "1", "33R", "R_0402", "Yageo", "RC-33R", "DNP"]], sda=["I2C_SDA", "SDA_B"],
+                        capacitance_pf=50, tag="b")
+        self.assertEqual(failed_subjects(cut), {"variant:BASE:bus:SENSOR:SDA:segment:SDA_B"})
+        failure = cut.failures[0]
+        self.assertIs(failure.severity, Severity.HIGH)
+        self.assertIn("segment SDA_B (U3.3) has no pull-up fitted (cut off from the rest of the line: R8 not fitted)",
+                      failure.message)
+        self.assertIn("variant:BASE:bus:SENSOR:SDA", cut.evaluated)  # the MCU side still has its pull-up and passes
+        # A test point alone behind an open link is not a device: nothing to fail.
+        d2 = rated_design()
+        add_part(d2, "R8", passive2())
+        component(d2, "R8")["parameters"] = {"Resistance": "33R"}
+        add_part(d2, "TP1", _pins(("1", None, "passive")))
+        next(n for n in d2["nets"] if n["name"] == "I2C_SDA")["nodes"].append({"refdes": "R8", "pin": "1"})
+        add_net(d2, "SDA_B", "R8.2", "TP1.1")
+        rows = base + [["R8", "1", "33R", "R_0402", "Yageo", "RC-33R", "DNP"], ["TP1", "1", "TP", "TP", "x", "TP-1", ""]]
+        self.assertEqual(self._bus(d2, rows, sda=["I2C_SDA", "SDA_B"], capacitance_pf=50, tag="c").outcome, Outcome.PASS)
+
+    def test_bus_declarations(self):
+        cfg = rated_config()
+        del cfg["i2c_buses"]
+        run = run_one("R-I2C-001", build_inputs(self.ws, rated_design(), config=cfg))
+        self.assertEqual(run.outcome, Outcome.INDETERMINATE)
+        cfg["i2c_buses"] = buses()
+        self.assertEqual(run_one("R-I2C-001", build_inputs(self.ws, rated_design(), config=cfg, tag="b")).outcome,
+                         Outcome.NOT_APPLICABLE)
+        for bad in (buses(dict(I2C, mode="turbo")), buses(dict(I2C, scl=[])), buses(dict(I2C, sda=["I2C_SCL"])),
+                    buses(I2C, I2C), buses(dict(I2C, capacitance_pf=0)), [I2C], {"buses": [I2C]}, "none"):
+            with self.assertRaises(ConfigError, msg=bad):
+                config_from_dict({"i2c_buses": bad})
+        for bad in ({"rails": []}, {"declared_by": "A", "rails": [{"net": "X", "min_v": 5, "max_v": 3}]},
+                    {"declared_by": "A", "rails": [{"net": "X", "min_v": 0, "max_v": 1}, {"net": "X", "min_v": 0, "max_v": 1}]},
+                    {"declared_by": "A", "rails": [{"net": "X", "min_v": "0", "max_v": 1}]}):
+            with self.assertRaises(ConfigError, msg=bad):
+                config_from_dict({"rail_voltages": bad})
+        for bad in ({"declared_by": "A", "reference": "r", "capacitor_voltage_ratio_max": 1.2},
+                    {"declared_by": "A", "capacitor_voltage_ratio_max": 0.8}, {"reference": "r", "capacitor_voltage_ratio_max": 0.8}):
+            with self.assertRaises(ConfigError, msg=bad):
+                config_from_dict({"derating_policy": bad})
+        config = config_from_dict({"rail_voltages": {"declared_by": "A", "rails": [{"net": "NOPE", "min_v": 0, "max_v": 1}]},
+                                   "i2c_buses": buses(dict(I2C, scl=["MISSING"]))})
+        self.assertEqual(validate_against_design(config, design_from_dict(pilot_design()), []),
+                         ["rail_voltages names net 'NOPE', which is not in the design",
+                          "i2c_buses 'SENSOR' names net 'MISSING', which is not in the design"])
+
+    def test_rule_lists_and_run_identifier(self):
+        self.assertEqual([(r.rule_id, r.version) for r in RULES_1B], [("R-DER-001", "1.0.0"), ("R-I2C-001", "1.2.0")])
+        self.assertEqual(RULES, RULES_1A + RULES_1B)
+        self.assertEqual(RULESET_RUN_ID, f"{RULESET_ID}+1B-2026-11-30-d3")
+
+    def test_part_parameters_come_from_the_edif_export_and_are_cross_checked(self):
+        netlist = self.ws.root / "KINDS.NET"
+        netlist.write_bytes(protel2_kinds_text().encode("cp1252"))
+        plain = derive(netlist, "K", "A")
+        # The Protel 2.0 netlist does not list every parameter, so on its own it does not grant the capability.
+        self.assertFalse(plain["capabilities"]["component_parameters"]["present"])
+        self.assertIn("--edif", plain["capabilities"]["component_parameters"]["note"])
+        kinds = {"R9": "Standard (No BOM)", "NT1": "Net Tie (In BOM)"}
+        refs = [c["refdes"] for c in plain["components"]]
+
+        def edf(name: str, properties) -> Path:
+            path = self.ws.root / name
+            path.write_bytes(edif_text(plain, properties=properties).encode("cp1252"))
+            return path
+
+        agreeing = edf("a.EDF", {r: {"Component Kind": kinds.get(r, "Standard"), "Voltage Rating": "50V"} for r in refs})
+        doc = derive(netlist, "K", "A", edif_path=agreeing)
+        self.assertTrue(doc["capabilities"]["component_parameters"]["present"])
+        self.assertIn("Every parameter both exports state agrees", doc["capabilities"]["component_parameters"]["note"])
+        r9 = next(c for c in doc["components"] if c["refdes"] == "R9")["parameters"]
+        self.assertEqual(r9["Voltage Rating"], "50V")              # in the EDIF only
+        self.assertEqual(r9["Component Kind"], "Standard (No BOM)")  # in both, the same
+        self.assertEqual(r9["Lead Spacing"], '0.394" (10.00mm)')    # an unescaped quote survives
+        self.assertNotIn("UniqueId", r9)                            # export bookkeeping, not a part attribute
+        self.assertEqual(doc["derivation"]["inputs"]["edif_parameters"], sha256_file(agreeing))
+        self.assertEqual(design_from_dict(doc).components["U7"].parameters["Component Kind"], "Standard")
+        self.assertEqual(verify_derivation(doc, netlist, None, agreeing), [])
+        self.assertIn("supply it", verify_derivation(doc, netlist, None)[0])
+        # Connectivity is untouched by the EDIF: nets are the same with and without it.
+        self.assertEqual(doc["nets"], plain["nets"])
+        # A parameter the two exports state differently is dropped and listed, never chosen between.
+        differing = edf("b.EDF", {})  # every kind "Standard": R9 and NT1 now disagree with the netlist
+        doc = derive(netlist, "K", "A", no_bom_means_not_fitted=True, edif_path=differing)
+        note = doc["capabilities"]["component_parameters"]["note"]
+        self.assertIn("2 parameter(s) differ", note)
+        self.assertIn("R9 'Component Kind' (netlist 'Standard (No BOM)', EDIF 'Standard')", note)
+        r9 = next(c for c in doc["components"] if c["refdes"] == "R9")
+        self.assertNotIn("Component Kind", r9["parameters"])
+        self.assertNotIn("dnp", r9)  # so the convention states nothing about R9
+        self.assertIn("Fitting is not stated for 2 part(s)", doc["capabilities"]["schematic_dnp"]["note"])
+        # Exports of different designs are refused.
+        fewer = copy.deepcopy(plain)
+        fewer["components"] = [c for c in fewer["components"] if c["refdes"] != "R2"]
+        fewer["nets"] = [{**n, "nodes": [x for x in n["nodes"] if x["refdes"] != "R2"]} for n in fewer["nets"]]
+        other = self.ws.root / "c.EDF"
+        other.write_bytes(edif_text(fewer).encode("cp1252"))
+        with self.assertRaises(AltiumParseError) as caught:
+            derive(netlist, "K", "A", edif_path=other)
+        self.assertIn("do not hold the same parts (netlist only: R2", str(caught.exception))
+        bad = copy.deepcopy(doc)
+        bad["components"][0]["parameters"] = {"Voltage": 50}
+        with self.assertRaises(DesignSchemaError):
+            design_from_dict(bad)
+
+    def test_pull_up_to_a_rail_that_can_be_off_still_counts(self):
+        cfg = rated_config()
+        cfg["rail_voltages"] = dict(RAILS, rails=[dict(r, min_v=0) for r in RAILS["rails"]])
+        cfg["i2c_buses"] = buses(dict(I2C, capacitance_pf=50))
+        self.assertEqual(run_one("R-I2C-001", build_inputs(self.ws, rated_design(), config=cfg)).outcome, Outcome.PASS)
+
+
+# --------------------------------------------------------------------------- third layer (trial): buck design calculations
+
+PARTS = SKILL_ROOT / "parts_library"
+EXAMPLE_STAGE = SKILL_ROOT / "references" / "examples" / "buck_stage_example.json"
+
+
+class BuckCalculation(Base):
+    def _verdicts(self, change=None) -> dict[str, object]:
+        stage = buck.load_stage(EXAMPLE_STAGE, PARTS)
+        if change:
+            change(stage)
+        return {c.ident: c for c in buck.review(stage)}
+
+    def test_formulas(self):
+        self.assertAlmostEqual(buck.duty(12, 48), 0.25)
+        self.assertAlmostEqual(buck.ripple_pp(12, 48, 3.3e-6, 500e3), 12 * 0.75 / (3.3e-6 * 500e3))
+        self.assertAlmostEqual(buck.ripple_pp(5, 12, 10e-6, 400e3), 5 * (7 / 12) / 4.0)
+        low, mid, high = buck.frequency_bracket([[9520.0, 2.2e6], [97600.0, 220e3], [220000.0, 100e3]], 41200.0, 0.01)
+        self.assertAlmostEqual(low, 9520 * 2.2e6 / (41200 * 1.01))
+        self.assertAlmostEqual(high, 220000 * 100e3 / (41200 * 0.99))
+        self.assertTrue(low < mid < high)
+        self.assertTrue(500e3 < mid < 540e3)
+
+    def test_example_stage_numbers_are_reproduced_by_hand(self):
+        checks = self._verdicts()
+        by_verdict = {v: sorted(i for i, c in checks.items() if c.verdict == v) for v in (buck.FINDING, buck.VERIFY, buck.CANNOT)}
+        self.assertEqual(by_verdict, {buck.FINDING: ["C-5"],
+                                      buck.VERIFY: ["C-1", "D-1", "F-1", "I-1", "I-2", "I-3", "L-1", "L-2", "Q-2"],
+                                      buck.CANNOT: ["C-3", "C-4", "N-3", "Q-3"]})
+        # What is left as OK is static or nominal: set point, strap, enable divider, pin and part voltages.
+        self.assertEqual(sorted(i for i, c in checks.items() if c.verdict == buck.OK),
+                         ["C-2", "M-1", "N-2", "P-1", "P-2", "P-3", "Q-1", "V-1"])
+        # Current limit: 49 / 60 / 73 mV across 3 mohm, 1% resistor.
+        self.assertEqual(dict(checks["I-1"].numbers)["Peak current limit, min / typ / max"], "16.2 / 20.0 / 24.6 A")
+        # Set point: 0.8 V x (1 + 140 k / 10 k).
+        self.assertEqual(dict(checks["V-1"].numbers)["Set point, typical"], "12.000 V")
+        # Ripple at 28 V in with 4.7 uH at the frequency 41.2 k gives.
+        _, f_mid, _ = buck.frequency_bracket([[9520.0, 2.2e6], [97600.0, 220e3], [220000.0, 100e3]], 41200.0, 0.01)
+        expected = 12 * (1 - 12 / 28) / (4.7e-6 * f_mid)
+        self.assertIn(f"{expected:.2f} A peak to peak", dict(checks["L-1"].numbers)["Ripple at nominal input"])
+        # The 63 V electrolytic on a 60 V input is 95% of rating: the one finding.
+        self.assertIn("C10 is a 63 V aluminium electrolytic part at 95% of rating", checks["C-5"].summary)
+        # EN divider 100 k over 10 k: turn-on at 11 V, below the 18 V minimum input.
+        self.assertIn("turns the stage on at 11.0 V", checks["N-2"].summary)
+
+    def test_each_limit_can_be_broken(self):
+        def pullup(s):
+            s["netlist"]["pg_pullup"]["rail_v"] = 12.0
+        self.assertEqual(self._verdicts(pullup)["P-1"].verdict, buck.FINDING)
+
+        def shunt(s):
+            s["netlist"]["r_shunt_ohm"]["value"] = 0.005  # lowest limit 9.7 A, below the 10 A load
+        self.assertEqual(self._verdicts(shunt)["I-1"].verdict, buck.FINDING)
+
+        def small_shunt(s):
+            s["netlist"]["r_shunt_ohm"]["value"] = 0.002  # highest limit 36.9 A against 26 A / 35 A saturation
+        self.assertEqual(self._verdicts(small_shunt)["I-2"].verdict, buck.FINDING)
+
+        def both(s):
+            s["netlist"]["mode_straps"]["fitted_by_build"] = {"A": ["R6"], "B": ["R6", "R7"]}
+        self.assertEqual(self._verdicts(both)["M-1"].verdict, buck.FINDING)
+        self.assertIn("Both are fitted in B", self._verdicts(both)["M-1"].summary)
+
+        def neither(s):
+            s["netlist"]["mode_straps"]["fitted_by_build"] = {"A": []}
+        self.assertEqual(self._verdicts(neither)["M-1"].verdict, buck.VERIFY)
+
+        def late_enable(s):
+            s["netlist"]["en_network"]["r_bottom_ohm"] = 4700.0  # turn-on at 22.3 V, above the 18 V minimum
+        self.assertEqual(self._verdicts(late_enable)["N-2"].verdict, buck.FINDING)
+
+        def vccx(s):
+            s["netlist"]["vccx_rail_v"]["value"] = 12.0
+        self.assertEqual(self._verdicts(vccx)["P-2"].verdict, buck.FINDING)
+
+        def high_input(s):
+            s["intent"]["vin_max_v"]["value"] = 90.0  # 90% of the 100 V MOSFETs
+        self.assertEqual(self._verdicts(high_input)["Q-1"].verdict, buck.FINDING)
+
+        def no_rating(s):
+            for part in s["output_capacitors"]["parts"]:
+                part["ripple_a_rms"] = None
+        self.assertEqual(self._verdicts(no_rating)["C-1"].verdict, buck.CANNOT)
+
+    def test_part_records_are_required_and_reported_as_unverified(self):
+        stage = buck.load_stage(EXAMPLE_STAGE, PARTS)
+        self.assertEqual(sorted(stage["_records"]), ["EEHZK1E471P", "IAUCN10S7L040", "IHLP6767GZER4R7M5A", "LM5148-Q1"])
+        self.assertTrue(all(who is None for who in stage["_records"].values()))
+        markdown = buck.to_markdown(stage, buck.review(stage))
+        self.assertIn("| LM5148-Q1 | NOT VERIFIED: extracted by a model from the datasheet |", markdown)
+        self.assertEqual(stage["inductor"]["part"], "L1 IHLP6767GZER4R7M5A")  # the stage's own label is kept
+        self.assertEqual(stage["inductor"]["i_sat_20pct_a"]["value"], 26.0)   # the record's values are merged in
+        with self.assertRaises(buck.StageError) as caught:
+            buck.load_stage(EXAMPLE_STAGE, self.ws.root)  # an empty library
+        self.assertIn("part record 'LM5148-Q1' not usable", str(caught.exception))
+        bad = self.ws.write_json("bad_stage.json", {"schema": "something else"})
+        with self.assertRaises(buck.StageError):
+            buck.load_stage(bad, PARTS)
+        for record in sorted(PARTS.glob("*.json")):  # every shipped record names its datasheet and a source per value
+            doc = json.loads(record.read_text(encoding="utf-8"))
+            self.assertEqual(doc["schema"], "hwreview.part/1", record.name)
+            self.assertTrue(doc["datasheet"]["url"].startswith("https://"), record.name)
+            self.assertIn("verified_by", doc)
+            sources = [v for v in doc["values"].values() if isinstance(v, dict)] or [doc["values"]]
+            self.assertTrue(all("source" in v for v in sources), record.name)
+
+    def test_command_line(self):
+        cli = CommandLine("test_list_rules_and_check_coverage")
+        cli.ws = self.ws
+        out_path = self.ws.root / "review.md"
+        code, out, err = cli._run(["calc-buck", "--stage", str(EXAMPLE_STAGE), "--parts", str(PARTS), "--out", str(out_path)])
+        self.assertEqual(code, 0, err)
+        self.assertIn("**1 findings, 9 to verify, 4 could not be judged, 8 within limits.**", out_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(json.loads(out_path.with_suffix(".json").read_text(encoding="utf-8"))), 22)
+        code, _, err = cli._run(["calc-buck", "--stage", str(EXAMPLE_STAGE), "--parts", str(self.ws.root), "--out", str(out_path)])
+        self.assertEqual(code, 3)
+        self.assertIn("cannot review the stage", err)
+
+
+# --------------------------------------------------------------------------- review round 9 (A-53 to A-63)
+
+
+class Round9Layer1(Base):
+    """Astra's round 9 reproductions for the frozen rules, each with a positive control."""
+
+    def test_a53_identifiers_are_compared_whole_and_values_exactly(self):
+        # A part number is not a value, however it is spelled.
+        for a, b in (("2002411732", "2002411733R"), ("1234/A", "1234/B"), ("100nF", "0.1uF"), ("4N25", "4.25nF")):
+            self.assertFalse(values_match(a, b, identifier=True), (a, b))
+        self.assertTrue(values_match("lm5148 QRGY", "LM5148  qrgy", identifier=True))  # case and spacing only
+        # As values: exact decimals, so a suffix does not bring a tolerance back.
+        self.assertFalse(values_match("2002411732", "2002411733R"))
+        self.assertFalse(values_match("10000001", "10.000002M"))
+        for a, b in (("4700", "4.7k"), ("0.1uF", "100nF"), ("10k 1/4W", "10k 0.25W"), ("2R2", "2.2")):
+            self.assertTrue(values_match(a, b, letter_point=True), (a, b))
+        # Text neither value explains, different on the two sides, is not shown to be the same thing.
+        differing = compare_values("100n X", "100n Y", ("netlist", "BOM"))
+        self.assertIsNone(differing.match)
+        self.assertIn("text not interpreted differs ('X' in netlist, 'Y' in BOM)", differing.reason)
+        # "1234/A" reads as 1234 A; against "1234/B" the unit on one side faces unread text on the other.
+        lettered = compare_values("1234/A", "1234/B", ("netlist", "BOM"))
+        self.assertIsNone(lettered.match)
+        self.assertIn("one side states a unit (A) where BOM has text that was not interpreted ('B')", lettered.reason)
+        self.assertTrue(values_match("4.7 kΩ", "4700"))  # a unit on one side only, and no stray text: still a match
+        self.assertTrue(values_match("1234/A", "1234/a"))        # the same text: still a match, with a note
+        self.assertTrue(values_match("100nF", "100nF AEC-Q200"))  # stated on one side only: a note, as before
+
+    def test_a53_value_rule_treats_non_passive_parts_as_identifiers(self):
+        d = pilot_design()
+        component(d, "J1")["value"] = "2002411732"
+        rows = [r if r[0] != "J1" else ["J1", "1", "2002411733R", *r[3:]] for r in pilot_bom_rows()]
+        run = run_one("R-BOM-003", build_inputs(self.ws, d, bom_rows=rows))
+        self.assertEqual(failed_subjects(run), {"variant:BASE:refdes:J1"})
+        # Positive control: a resistor's value is still a value (4k7 against 4.7k in the fixture).
+        clean = run_one("R-BOM-003", build_inputs(self.ws, tag="b"))
+        self.assertIn("variant:BASE:refdes:R2", clean.evaluated)
+        self.assertEqual(failed_subjects(clean), set())
+        # A regulator "value" written two ways is two identifiers, not one voltage.
+        component(d, "U1")["value"] = "3.3V"
+        rows = [r if r[0] != "U1" else ["U1", "1", "3V3", *r[3:]] for r in pilot_bom_rows()]
+        self.assertIn("variant:BASE:refdes:U1", failed_subjects(run_one("R-BOM-003", build_inputs(self.ws, d, bom_rows=rows, tag="c"))))
+
+    def test_a54_part_missing_from_a_bom_that_states_fitting_is_unknown(self):
+        rows = [r if not r[0].startswith("R1") else ["R4", "1", *r[2:]] for r in pilot_bom_rows()]  # R1's row is gone
+        for config in (dict(PILOT_CONFIG, fitting_from_boms={"full_bom": "BASE", "declared_by": "A", "reason": "x"}), PILOT_CONFIG):
+            inputs = build_inputs(self.ws, bom_rows=rows, config=config, tag=str(len(config)))
+            self.assertIsNone(resolve_fitting(inputs).boms[0].dnp_state()["R1"])
+            driver = run_one("R-VAR-002", inputs)
+            self.assertIn("variant:BASE:net:RESET_N", indeterminate_subjects(driver))  # was a pass
+            self.assertIn("driven only if parts with unknown fitting are fitted: R1", driver.indeterminates[0].message)
+            self.assertIn("variant:BASE:net:RESET_N", indeterminate_subjects(run_one("R-VAR-001", inputs)))
+            self.assertEqual(failed_subjects(run_one("R-BOM-001", inputs)), {"variant:BASE:refdes:R1"})
+        # Positive control: with R1 listed, RESET_N is judged and passes.
+        clean = run_one("R-VAR-002", build_inputs(self.ws, tag="ok"))
+        self.assertIn("variant:BASE:net:RESET_N", clean.evaluated)
+        self.assertEqual(clean.outcome, Outcome.PASS)
+        # A non-BOM prefix (fiducial, mounting hole) is not expected on a BOM and stays out of it.
+        self.assertNotIn("MH1", resolve_fitting(build_inputs(self.ws, tag="mh")).boms[0].dnp_state())
+
+    def test_a55_edif_design_root_must_be_the_cell_that_holds_the_design(self):
+        good = edif_text(pilot_design())
+        self.assertEqual(len(parse_altium_edif(good).nets), 11)
+        root = "    (cellRef Top_SchDoc\n      (libraryRef SHEET_LIB)"
+        self.assertEqual(good.count(root), 1)
+        cases = {
+            "which is not the cell holding the connectivity": good.replace(root, "    (cellRef CELL_U1\n      (libraryRef COMPONENT_LIB)"),
+            "which is not defined": good.replace(root, "    (cellRef Nowhere\n      (libraryRef SHEET_LIB)"),
+            "which is not defined'": good.replace(root, "    (cellRef Top_SchDoc\n      (libraryRef COMPONENT_LIB)"),
+            "2 design blocks": good.rstrip("\n")[:-1] + "  (design Again\n    (cellRef Top_SchDoc\n      (libraryRef SHEET_LIB)\n    )\n  )\n)\n",
+            "refers to view 'otherview'": good.replace("(Instance U1\n            (viewRef NetlistView", "(Instance U1\n            (viewRef OtherView"),
+        }
+        for expected, text in cases.items():
+            self.assertNotEqual(text, good, expected)
+            with self.assertRaises(EdifError, msg=expected) as caught:
+                parse_altium_edif(text)
+            self.assertIn(expected.rstrip("'"), str(caught.exception), expected)
+        # Through the rule: the altered file is refused as bad input, so R-VAL-001 cannot pass on it.
+        path = self.ws.root / "root.EDF"
+        path.write_bytes(cases["which is not the cell holding the connectivity"].encode("cp1252"))
+        with self.assertRaises(ConnectivityReportError):
+            load_connectivity(path, EdifReport.REGEX)
+
+    def _driver(self, vdd_type: str, vdd_net: str) -> dict:
+        """The pilot design with RESET_N driven by U9's output instead of pulled up by R1."""
+        d = pilot_design()
+        add_part(d, "U9", _pins(("1", "OUT", "output"), ("2", "GND", "power_in"), ("3", "VDD", vdd_type)))
+        reset = next(n for n in d["nets"] if n["name"] == "RESET_N")
+        reset["nodes"] = [n for n in reset["nodes"] if n["refdes"] != "R1"] + [{"refdes": "U9", "pin": "1"}]
+        next(n for n in d["nets"] if n["name"] == "GND")["nodes"].append({"refdes": "U9", "pin": "2"})
+        if vdd_net == "VX":
+            add_net(d, "VX", "U9.3", "R1.2")
+        else:
+            next(n for n in d["nets"] if n["name"] == vdd_net)["nodes"].append({"refdes": "U9", "pin": "3"})
+            next(n for n in d["nets"] if n["name"] == "GND")["nodes"].append({"refdes": "R1", "pin": "2"})  # keep R1 connected
+        return d
+
+    def test_a56_one_recognised_supply_pin_does_not_complete_a_drivers_supply(self):
+        rows = pilot_bom_rows() + [["U9", "1", "BUF", "SOT", "TI", "BUF-1", ""]]
+        hidden = run_one("R-CONN-002", build_inputs(self.ws, self._driver("passive", "VX"), bom_rows=rows))
+        self.assertIn("net:RESET_N", indeterminate_subjects(hidden))  # was a pass
+        message = next(r.message for r in hidden.indeterminates if r.subject == "net:RESET_N")
+        self.assertIn("passive pin U9.3 is on VX, which is not a declared supply net, and may be a supply input", message)
+        # Positive controls: the same pin on a declared, available rail; and the pin typed as a supply.
+        for vdd_type in ("passive", "power_in"):
+            ok = run_one("R-CONN-002", build_inputs(self.ws, self._driver(vdd_type, "+3V3"), bom_rows=rows, tag=vdd_type))
+            self.assertIn("net:RESET_N", ok.evaluated, vdd_type)
+            self.assertNotIn("net:RESET_N", failed_subjects(ok) | indeterminate_subjects(ok), vdd_type)
+        # The engineer's declaration of the pin stands, as it does for a part with no supply pin listed.
+        cfg = dict(PILOT_CONFIG, declared_sources=PILOT_CONFIG.get("declared_sources", []) + [
+            {"kind": "pin", "refdes": "U9", "pin": "1", "reason": "supervisor output; VDD is the passive pin"}])
+        declared = run_one("R-CONN-002", build_inputs(self.ws, self._driver("passive", "VX"), bom_rows=rows, config=cfg, tag="d"))
+        self.assertIn("net:RESET_N", declared.evaluated)
+
+    def test_passive_pin_of_a_multi_pin_part_makes_a_net_unresolved_not_failed(self):
+        # An IC status pin the library types as passive may well drive: "no source" is not proven.
+        d = pilot_design()
+        add_part(d, "U9", _pins(("1", "STAT", "passive"), ("2", "GND", "power_in"), ("3", "VDD", "power_in")))
+        add_part(d, "U10", _pins(("1", "IN", "input"), ("2", "GND", "power_in"), ("3", "VDD", "power_in")))
+        add_net(d, "STATUS", "U9.1", "U10.1")
+        for ref in ("U9", "U10"):
+            next(n for n in d["nets"] if n["name"] == "GND")["nodes"].append({"refdes": ref, "pin": "2"})
+            next(n for n in d["nets"] if n["name"] == "+3V3")["nodes"].append({"refdes": ref, "pin": "3"})
+        run = run_one("R-CONN-002", build_inputs(self.ws, d, report_rows=None))
+        self.assertIn("net:STATUS", indeterminate_subjects(run))
+        self.assertIn("U9.1 (passive) may drive", next(r.message for r in run.indeterminates if r.subject == "net:STATUS"))
+        # Negative control: an input with only a two-pin part on it has no possible source, and still fails.
+        d2 = pilot_design()
+        add_part(d2, "U10", _pins(("1", "IN", "input"), ("2", "GND", "power_in"), ("3", "VDD", "power_in")))
+        add_part(d2, "C9", passive2())
+        add_net(d2, "TIMER", "U10.1", "C9.1")
+        next(n for n in d2["nets"] if n["name"] == "GND")["nodes"] += [{"refdes": "U10", "pin": "2"}, {"refdes": "C9", "pin": "2"}]
+        next(n for n in d2["nets"] if n["name"] == "+3V3")["nodes"].append({"refdes": "U10", "pin": "3"})
+        self.assertIn("net:TIMER", failed_subjects(run_one("R-CONN-002", build_inputs(self.ws, d2, report_rows=None, tag="b"))))
+
+    def test_driver_lost_rule_does_not_pass_when_it_judged_no_net_with_inputs(self):
+        cfg = {k: v for k, v in PILOT_CONFIG.items() if k not in ("supply_nets", "declared_sources")}
+        run = run_one("R-VAR-002", build_inputs(self.ws, config=cfg))  # no rails declared: nothing is driven
+        self.assertEqual(run.outcome, Outcome.INDETERMINATE)
+        self.assertIn("no net with inputs could be judged", run.reason)
+        self.assertTrue(run.skipped)
+        # Positive control: with the rails declared the same rule judges the nets and passes.
+        self.assertEqual(run_one("R-VAR-002", build_inputs(self.ws, tag="b")).outcome, Outcome.PASS)
+
+    def test_a57_a_parameter_the_exports_dispute_blocks_every_name_for_that_quantity(self):
+        merged, differing = merge_parameters({"Voltage Rating": "25V", "Voltage": "50V"}, {"Voltage Rating": "50V", "Voltage": "50V"})
+        self.assertEqual((merged, [name for name, _a, _b in differing]), ({"Voltage": "50V"}, ["Voltage Rating"]))
+        d = rated_design()
+        component(d, "C1").update(parameters=merged, parameter_conflicts=["Voltage Rating"])
+        run = run_one("R-DER-001", build_inputs(self.ws, d, config=rated_config()))
+        self.assertEqual(indeterminate_subjects(run), {"refdes:C1"})  # was a pass at 36 V on a "50 V" part
+        self.assertIn("the exports state 'Voltage Rating' differently", run.indeterminates[0].message)
+        # Positive control: a dispute about an unrelated parameter does not touch the rating.
+        component(d, "C1")["parameter_conflicts"] = ["Packaging"]
+        self.assertEqual(run_one("R-DER-001", build_inputs(self.ws, d, config=rated_config(), tag="b")).outcome, Outcome.PASS)
+        # The parser writes the conflict into the design file, and the schema keeps it.
+        netlist = self.ws.root / "KINDS.NET"
+        netlist.write_bytes(protel2_kinds_text().encode("cp1252"))
+        plain = derive(netlist, "K", "A")
+        edf = self.ws.root / "k.EDF"
+        edf.write_bytes(edif_text(plain).encode("cp1252"))  # every kind "Standard": R9 and NT1 are disputed
+        doc = derive(netlist, "K", "A", edif_path=edf)
+        r9 = next(c for c in doc["components"] if c["refdes"] == "R9")
+        self.assertEqual(r9["parameter_conflicts"], ["Component Kind"])
+        self.assertEqual(design_from_dict(doc).components["R9"].parameter_conflicts, ("Component Kind",))
+        bad = copy.deepcopy(doc)
+        bad["components"][0]["parameter_conflicts"] = "Voltage"
+        with self.assertRaises(DesignSchemaError):
+            design_from_dict(bad)
+
+
+class Round9Layer2(Base):
+    def _run(self, design=None, bom_rows=None, tag="", header=None, **bus):
+        cfg = rated_config()
+        cfg["i2c_buses"] = buses(dict(I2C, **bus))
+        if header is None:
+            return run_one("R-I2C-001", build_inputs(self.ws, design or rated_design(), bom_rows, cfg, tag=tag))
+        config = config_from_dict(cfg)
+        bom = load_bom_csv(self.ws.write_csv(f"plain{tag}.csv", header, bom_rows), "BASE", config.bom_columns, False)
+        return run_one("R-I2C-001", ReviewInputs(design_from_dict(design or rated_design()), (bom,), None, config))
+
+    def test_a58_no_fitting_information_is_not_all_fitted(self):
+        header = ["Designator", "Quantity", "Value", "Footprint", "Manufacturer", "MPN"]
+        run = self._run(bom_rows=[r[:6] for r in pilot_bom_rows()], header=header, capacitance_pf=50)
+        self.assertEqual(run.outcome, Outcome.INDETERMINATE)  # was a pass
+        self.assertEqual(indeterminate_subjects(run), {"variant:BASE"})
+        self.assertIn("carries no fitting information", run.indeterminates[0].message)
+        # No BOM at all: the netlist as drawn is not a build.
+        cfg = rated_config()
+        cfg["i2c_buses"] = buses(dict(I2C, capacitance_pf=50))
+        inputs = build_inputs(self.ws, rated_design(), config=cfg, tag="n")
+        none = run_one("R-I2C-001", ReviewInputs(inputs.design, (), None, inputs.config))
+        self.assertEqual(none.outcome, Outcome.INDETERMINATE)
+        self.assertIn("no BOM supplied", none.reason)
+        # Positive control: a BOM that states fitting is judged.
+        self.assertEqual(self._run(capacitance_pf=50, tag="ok").outcome, Outcome.PASS)
+        # A pull-up missing from that BOM has unknown fitting, so its line is not judged.
+        rows = [r for r in pilot_bom_rows() if not r[0].startswith("R2")] + [["R2", "1", "4.7k", "R_0402", "Yageo", "RC", ""]]
+        missing = self._run(bom_rows=rows, capacitance_pf=50, tag="m")
+        self.assertIn("variant:BASE:bus:SENSOR:SCL", indeterminate_subjects(missing))
+        self.assertIn("fitting unknown for pull-up R3", missing.indeterminates[0].message)
+
+    def _series(self, ohms: str) -> tuple[dict, list]:
+        d = rated_design()
+        add_part(d, "R8", passive2())
+        component(d, "R8")["parameters"] = {"Resistance": ohms}
+        sda = next(n for n in d["nets"] if n["name"] == "I2C_SDA")
+        sda["nodes"] = [n for n in sda["nodes"] if n["refdes"] != "U3"] + [{"refdes": "R8", "pin": "1"}]
+        add_net(d, "SDA_B", "R8.2", "U3.3")
+        return d, pilot_bom_rows() + [["R8", "1", ohms, "R_0402", "Yageo", "RC", ""]]
+
+    def test_a59_a_large_series_resistor_is_not_a_wire(self):
+        d, rows = self._series("100kR")
+        run = self._run(d, rows, sda=["I2C_SDA", "SDA_B"], capacitance_pf=50)
+        self.assertEqual(indeterminate_subjects(run), {"variant:BASE:bus:SENSOR:SDA"})  # was a pass
+        self.assertIn("series resistor R8 (Resistance = '100kR') is not established as 100 ohm or less",
+                      run.indeterminates[0].message)
+        d, rows = self._series("unknown")
+        self.assertEqual(indeterminate_subjects(self._run(d, rows, sda=["I2C_SDA", "SDA_B"], capacitance_pf=50, tag="u")),
+                         {"variant:BASE:bus:SENSOR:SDA"})
+        d, rows = self._series("0R")  # positive control: a zero-ohm link is a wire
+        self.assertEqual(self._run(d, rows, sda=["I2C_SDA", "SDA_B"], capacitance_pf=50, tag="0R").outcome, Outcome.PASS)
+        for ohms in ("33R", "100R"):  # reachable, so a missing pull-up would be seen, but no electrical verdict (A-67)
+            d, rows = self._series(ohms)
+            run = self._run(d, rows, sda=["I2C_SDA", "SDA_B"], capacitance_pf=50, tag=ohms)
+            self.assertIn("are not calculated", run.indeterminates[0].message, ohms)
+
+    def test_a60_numbers_that_are_not_finite_are_refused_everywhere(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ConfigError, msg=bad):
+                config_from_dict({"i2c_buses": buses(dict(I2C, capacitance_pf=bad))})
+            with self.assertRaises(ConfigError, msg=bad):
+                config_from_dict({"rail_voltages": {"declared_by": "A", "rails": [{"net": "X", "min_v": 0, "max_v": bad}]}})
+            with self.assertRaises(ConfigError, msg=bad):
+                config_from_dict({"derating_policy": {"declared_by": "A", "reference": "r", "capacitor_voltage_ratio_max": bad}})
+        for text in ('{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}', '{"a": 1e999}'):
+            with self.assertRaises(ValueError, msg=text):
+                strict_loads(text)
+        self.assertEqual(strict_loads('{"a": 1e3, "b": [0.5, 2]}'), {"a": 1000.0, "b": [0.5, 2]})
+        # Through each file the tool reads: configuration, design file, stage description, part record.
+        path = self.ws.root / "nan.json"
+        path.write_text('{"i2c_buses": {"declared_by": "A", "buses": [{"name": "B", "mode": "fast", "scl": ["A"], '
+                        '"sda": ["B"], "capacitance_pf": NaN}]}}', encoding="utf-8")
+        with self.assertRaises(ConfigError):
+            load_config(path)
+        stage = json.loads(EXAMPLE_STAGE.read_text(encoding="utf-8"))
+        text = json.dumps(stage).replace('"value": 60.0', '"value": NaN', 1)
+        self.assertIn("NaN", text)
+        bad_stage = self.ws.root / "stage.json"
+        bad_stage.write_text(text, encoding="utf-8")
+        with self.assertRaises(buck.StageError):
+            buck.load_stage(bad_stage, PARTS)
+        library = self.ws.root / "lib"
+        library.mkdir()
+        for record in PARTS.glob("*.json"):
+            (library / record.name).write_text(record.read_text(encoding="utf-8").replace("0.049", "Infinity", 1), encoding="utf-8")
+        with self.assertRaises(buck.StageError):
+            buck.load_stage(EXAMPLE_STAGE, library)
+
+    def test_device_not_fitted_in_a_variant_needs_no_pull_up(self):
+        # Both the pull-up R3 and the only devices on SCL... U3 stays; make U3 the lone device behind a link.
+        d, rows = self._series("33R")
+        rows = [r for r in rows if r[0] not in ("U3", "R8")] + [["U3", "1", "SENSOR", "DFN-6", "Bosch", "SENS-6", "DNP"],
+                                                             ["R8", "1", "33R", "R_0402", "Yageo", "RC", "DNP"]]
+        run = self._run(d, rows, sda=["I2C_SDA", "SDA_B"], capacitance_pf=50)
+        self.assertEqual(failed_subjects(run), set())  # the cut-off segment holds no fitted device
+        # Control: with U3 fitted and the link open, the segment fails as before.
+        rows = [r for r in rows if r[0] != "U3"] + [["U3", "1", "SENSOR", "DFN-6", "Bosch", "SENS-6", ""]]
+        self.assertEqual(failed_subjects(self._run(d, rows, sda=["I2C_SDA", "SDA_B"], capacitance_pf=50, tag="b")),
+                         {"variant:BASE:bus:SENSOR:SDA:segment:SDA_B"})
+
+    def test_bus_declaration_names_its_author(self):
+        config = config_from_dict({"i2c_buses": buses(I2C)})
+        self.assertEqual(config.to_canonical_dict()["i2c_buses"]["declared_by"], "A. Engineer")
+        self.assertEqual(config_from_dict({"i2c_buses": buses()}).i2c_buses, ())
+        with self.assertRaises(ConfigError):
+            config_from_dict({"i2c_buses": {"buses": [I2C]}})
+
+
+class Round9Layer3(Base):
+    def _verdicts(self, change):
+        stage = buck.load_stage(EXAMPLE_STAGE, PARTS)
+        change(stage)
+        return {c.ident: c for c in buck.review(stage)}
+
+    def test_a61_a_pin_above_its_absolute_maximum_is_a_finding(self):
+        def low_vout_pin(s):
+            s["controller"] = copy.deepcopy(s["controller"])
+            s["controller"]["vout_pin_abs_max_v"]["value"] = 10.0
+
+        def high_vin(s):
+            s["intent"]["vin_max_v"]["value"] = 100.0
+
+        def near_vin(s):
+            s["intent"]["vin_max_v"]["value"] = 80.0  # within a tenth of 85 V
+
+        self.assertEqual(self._verdicts(low_vout_pin)["P-3"].verdict, buck.FINDING)  # was OK
+        self.assertIn("Above the absolute maximum: VOUT and ISNS+", self._verdicts(low_vout_pin)["P-3"].summary)
+        self.assertEqual(self._verdicts(high_vin)["P-3"].verdict, buck.FINDING)      # was VERIFY
+        self.assertEqual(self._verdicts(near_vin)["P-3"].verdict, buck.VERIFY)
+        self.assertEqual(self._verdicts(lambda s: None)["P-3"].verdict, buck.OK)
+
+    def test_a62_ripple_is_judged_per_capacitor_not_against_a_sum_of_ratings(self):
+        def uneven(s):
+            s["output_capacitors"]["parts"] = [
+                {"refdes": ["C1"], "part": "A", "kind": "polymer", "c_f": 100e-6, "v_rated": 25.0, "esr_ohm": 0.01, "ripple_a_rms": 0.1, "source": "t"},
+                {"refdes": ["C2"], "part": "B", "kind": "polymer", "c_f": 100e-6, "v_rated": 25.0, "esr_ohm": 1.0, "ripple_a_rms": 10.0, "source": "t"}]
+
+        check = self._verdicts(uneven)["C-1"]
+        self.assertEqual(check.verdict, buck.VERIFY)  # was OK: 10.1 A of summed rating hid a 0.1 A part
+        self.assertIn("above 80% of the smallest capacitor rating (0.1 A)", check.summary)
+        # The example's two identical capacitors are nominally within their rating; that is not a bound (A-74).
+        self.assertIn("is within 80%", self._verdicts(lambda s: None)["C-1"].summary)
+
+    def test_a63_output_capacitors_use_the_limit_for_their_own_technology(self):
+        def polymer(s):
+            s["policy"]["polymer_voltage_ratio_max"]["value"] = 0.5
+            s["output_capacitors"]["parts"] = [
+                {"refdes": ["C1", "C2"], "part": "P", "kind": "polymer aluminium", "c_f": 100e-6, "v_rated": 20.0, "esr_ohm": 0.02, "ripple_a_rms": 3.0, "source": "t"}]
+
+        check = self._verdicts(polymer)["C-2"]
+        self.assertEqual(check.verdict, buck.FINDING)  # was OK under the ceramic limit
+        self.assertIn("(limit 50%)", check.summary)
+        self.assertIn("12.35 V", check.summary)  # the highest set point (0.808 V x (1 + 141.4 k / 9.9 k)), not a fixed 1%
+
+        def polymer_ok(s):
+            polymer(s)
+            s["policy"]["polymer_voltage_ratio_max"]["value"] = 0.7
+        self.assertEqual(self._verdicts(polymer_ok)["C-2"].verdict, buck.OK)
+
+    def test_verdicts_are_conditional_on_unverified_inputs(self):
+        stage = buck.load_stage(EXAMPLE_STAGE, PARTS)
+        markdown = buck.to_markdown(stage, buck.review(stage))
+        self.assertIn("**Conditional.** These results are arithmetic on inputs that have not all been verified: unverified "
+                      "part records (EEHZK1E471P, IAUCN10S7L040, IHLP6767GZER4R7M5A, LM5148-Q1)", markdown)
+        # A value the stage states over a part record is listed as an override.
+        raw = json.loads(EXAMPLE_STAGE.read_text(encoding="utf-8"))
+        raw["inductor"]["i_sat_20pct_a"] = {"value": 99.0, "basis": "assumption", "source": "override"}
+        path = self.ws.write_json("override.json", raw)
+        stage = buck.load_stage(path, PARTS)
+        self.assertEqual(stage["_overrides"], ["IHLP6767GZER4R7M5A: i_sat_20pct_a"])
+        self.assertIn("values the stage states over a part record (IHLP6767GZER4R7M5A: i_sat_20pct_a)",
+                      buck.to_markdown(stage, buck.review(stage)))
+
+    def test_shunt_heating_enable_bounds_and_frequency_caveat(self):
+        checks = self._verdicts(lambda s: None)
+        # F-1 is an estimate until the datasheet equation is in the record: never "within limits".
+        self.assertEqual(checks["F-1"].verdict, buck.VERIFY)
+        # N-2 with 1% resistors: latest turn-on 1.05 V x (1 + 101 k / 9.9 k) = 11.76 V, below 18 V.
+        self.assertIn("11.8 V at the latest", checks["N-2"].summary)
+        self.assertEqual(checks["N-2"].verdict, buck.OK)
+
+        def no_tolerance(s):
+            del s["netlist"]["en_network"]["tol"]
+        self.assertEqual(self._verdicts(no_tolerance)["N-2"].verdict, buck.VERIFY)
+
+        def tight(s):
+            s["netlist"]["en_network"]["r_bottom_ohm"] = 6200.0  # typical 17.1 V, latest 18.3 V against 18 V
+        self.assertEqual(self._verdicts(tight)["N-2"].verdict, buck.VERIFY)
+        # I-3 uses RMS current: more than Iout^2 x R.
+        load_w = float(dict(checks["I-3"].numbers)["Dissipation at full load"].split()[0])
+        self.assertGreater(load_w, 10.0 ** 2 * 0.003)
+
+
+# --------------------------------------------------------------------------- review round 10 (A-64 to A-70)
+
+
+class Round10(Base):
+    """Astra's round 10 reproductions, each with a positive control."""
+
+    def _r1(self, bom_value: str, tag: str, config: dict | None = None):
+        rows = [r if not r[0].startswith("R1") else ["R1, R4", "2", bom_value, *r[3:]] for r in pilot_bom_rows()]
+        return run_one("R-BOM-003", build_inputs(self.ws, pilot_design(), bom_rows=rows, config=config, tag=tag))
+
+    def test_a64_a_unit_of_another_dimension_is_a_mismatch(self):
+        for wrong in ("10kH", "10kF", "10k V"):
+            run = self._r1(wrong, wrong)
+            self.assertEqual(failed_subjects(run), {"variant:BASE:refdes:R1", "variant:BASE:refdes:R4"}, wrong)  # was a pass
+            self.assertIn("units differ", run.failures[0].message)
+        for right in ("10k", "10kΩ", "10 kOhm", "10000", "10000R"):  # positive controls
+            self.assertEqual(failed_subjects(self._r1(right, "ok" + right)), set(), right)
+        # Both sides agreeing on the wrong dimension is still wrong for the part.
+        both = compare_values("10uF", "10uF", ("netlist", "BOM"), expected_unit="ohm", unit_required=True)
+        self.assertIs(both.match, False)
+        self.assertIn("conflicts with the quantity declared for this part class in value_units (ohm)", both.reason)
+        self.assertTrue(values_match("100nF", "0.1u", expected_unit="F", unit_required=True))
+        self.assertFalse(values_match("100nF", "100nH", expected_unit="F", unit_required=True))
+        # A numeric class with no declared quantity: an omitted unit cannot be resolved.
+        undecided = compare_values("25M", "25MHz", ("netlist", "BOM"), unit_required=True)
+        self.assertIsNone(undecided.match)
+        self.assertIn("no quantity is declared for this part class", undecided.reason)
+        self.assertTrue(values_match("25MHz", "25000kHz", unit_required=True))  # both state it: decidable
+        self.assertTrue(values_match("25M", "25MHz", expected_unit="Hz", unit_required=True))
+
+    def test_a64_quantity_comes_from_the_declared_part_class(self):
+        d = pilot_design()
+        add_part(d, "Y1", passive2(), value="25M")
+        rows = pilot_bom_rows() + [["Y1", "1", "25MHz", "XTAL", "Abracon", "ABM-25", ""]]
+        base = dict(PILOT_CONFIG, passive_value_prefixes=["R", "C", "L", "Y"])
+        run = run_one("R-BOM-003", build_inputs(self.ws, d, bom_rows=rows, config=base))
+        self.assertIn("variant:BASE:refdes:Y1", indeterminate_subjects(run))
+        declared = dict(base, value_units={"R": "ohm", "C": "F", "L": "H", "Y": "Hz"})
+        run = run_one("R-BOM-003", build_inputs(self.ws, d, bom_rows=rows, config=declared, tag="b"))
+        self.assertIn("variant:BASE:refdes:Y1", run.evaluated)
+        self.assertEqual(failed_subjects(run) | indeterminate_subjects(run), set())
+        self.assertEqual(config_from_dict({}).value_units, {"R": "ohm", "RN": "ohm", "RA": "ohm", "RP": "ohm", "C": "F", "L": "H"})
+        for bad in ({"R": "furlong"}, ["R"], {"": "ohm"}):
+            with self.assertRaises(ConfigError, msg=bad):
+                config_from_dict({"value_units": bad})
+        self.assertNotEqual(run_one("R-BOM-003", build_inputs(self.ws, tag="c")).config_digest,
+                            run_one("R-BOM-003", build_inputs(self.ws, config=declared, tag="d")).config_digest)
+
+    def _driver(self, vdd_connected_to: str | None) -> tuple[dict, list]:
+        d = pilot_design()
+        add_part(d, "U9", _pins(("1", "OUT", "output"), ("2", "GND", "power_in"), ("3", "VDD", "passive")))
+        reset = next(n for n in d["nets"] if n["name"] == "RESET_N")
+        reset["nodes"] = [n for n in reset["nodes"] if n["refdes"] != "R1"] + [{"refdes": "U9", "pin": "1"}]
+        next(n for n in d["nets"] if n["name"] == "GND")["nodes"] += [{"refdes": "U9", "pin": "2"}, {"refdes": "R1", "pin": "2"}]
+        if vdd_connected_to:
+            next(n for n in d["nets"] if n["name"] == vdd_connected_to)["nodes"].append({"refdes": "U9", "pin": "3"})
+        return d, pilot_bom_rows() + [["U9", "1", "BUF", "SOT", "TI", "BUF-1", ""]]
+
+    def test_a65_an_unconnected_passive_pin_may_be_the_supply_input(self):
+        d, rows = self._driver(None)
+        run = run_one("R-CONN-002", build_inputs(self.ws, d, bom_rows=rows))
+        self.assertIn("net:RESET_N", indeterminate_subjects(run))  # was a pass
+        self.assertIn("passive pin U9.3 is unconnected and may be a supply input",
+                      next(r.message for r in run.indeterminates if r.subject == "net:RESET_N"))
+        d, rows = self._driver("+3V3")  # positive control: the pin on an available declared rail
+        ok = run_one("R-CONN-002", build_inputs(self.ws, d, bom_rows=rows, tag="b"))
+        self.assertIn("net:RESET_N", ok.evaluated)
+        # The same rule for a rail's source part: a cell with one terminal left open.
+        d = pilot_design()
+        add_part(d, "BT1", _pins(("1", "+", "passive"), ("2", "-", "passive")))
+        add_part(d, "R9", passive2())
+        component(d, "U2")["pins"].append({"number": "11", "type": "input"})
+        move_node(d, "BT1.1", "VBAT")
+        move_node(d, "R9.1", "VBAT")
+        add_net(d, "SIG", "U2.11", "R9.2")
+        rows = pilot_bom_rows() + [["BT1", "1", "X", "FP", "Y", "P", ""], ["R9", "1", "X", "FP", "Y", "P", ""]]
+        cfg = {**PILOT_CONFIG, "supply_nets": [*PILOT_CONFIG["supply_nets"], {"net": "VBAT", "sources": ["BT1"], "reason": "cell"}]}
+        run = run_one("R-CONN-002", build_inputs(self.ws, d, rows, config=cfg, tag="c"))
+        self.assertIn("passive pin BT1.2 is unconnected and may be a supply input; state supplied_from",
+                      next(r.message for r in run.results if r.subject == "net:SIG"))
+
+    def test_a66_the_cell_that_holds_the_design_is_defined_once(self):
+        good = edif_text(pilot_design())
+        marker = "    (cell Top_SchDoc\n"
+        empty = ("    (cell Top_SchDoc\n      (cellType generic)\n      (view netListView\n        (viewType netlist)\n"
+                 "        (interface\n        )\n        (contents\n        )\n      )\n    )\n")
+        end_of_library = "       )\n     )\n   )\n  )\n  (design"
+        self.assertEqual((good.count(marker), good.count(end_of_library)), (1, 1))
+        for text in (good.replace(marker, empty + marker),                                  # the empty one first: was accepted
+                     good.replace(end_of_library, "       )\n     )\n   )\n" + empty + "  )\n  (design")):  # the empty one last
+            with self.assertRaises(EdifError) as caught:
+                parse_altium_edif(text)
+            self.assertIn("which holds connectivity, is defined more than once", str(caught.exception))
+        # A repeated library cell must match in view as well as in pins.
+        same = edif_text(pilot_design(), repeat_cells=("U1",))
+        self.assertEqual(len(parse_altium_edif(same).nets), 11)  # positive control: an identical repeat
+        first = same.index("(cell (rename CELL_U1")
+        second = same.index("(cell (rename CELL_U1", first + 1)
+        other_view = same[:second] + same[second:].replace("(view netListView", "(view otherView", 1)
+        with self.assertRaises(EdifError) as caught:
+            parse_altium_edif(other_view)
+        self.assertIn("different pins or a different view", str(caught.exception))
+
+    def _series(self, ohms: str, capacitance: float, tag: str):
+        d = rated_design()
+        add_part(d, "R8", passive2())
+        component(d, "R8")["parameters"] = {"Resistance": ohms}
+        sda = next(n for n in d["nets"] if n["name"] == "I2C_SDA")
+        sda["nodes"] = [n for n in sda["nodes"] if n["refdes"] != "U3"] + [{"refdes": "R8", "pin": "1"}]
+        add_net(d, "SDA_B", "R8.2", "U3.3")
+        cfg = rated_config()
+        cfg["i2c_buses"] = buses(dict(I2C, sda=["I2C_SDA", "SDA_B"], capacitance_pf=capacitance))
+        rows = pilot_bom_rows() + [["R8", "1", ohms, "R_0402", "Yageo", "RC", ""]]
+        return run_one("R-I2C-001", build_inputs(self.ws, d, rows, cfg, tag=tag))
+
+    def test_a67_series_resistance_gets_no_electrical_verdict(self):
+        run = self._series("100R", 75, "a")  # 4.7 k + 100 ohm with 75 pF beyond it: 305 ns against 300 ns
+        self.assertEqual(indeterminate_subjects(run), {"variant:BASE:bus:SENSOR:SDA"})  # was a pass
+        message = run.indeterminates[0].message
+        self.assertIn("100 ohm in series (R8)", message)
+        self.assertIn("depend on where the capacitance sits and are not calculated", message)
+        self.assertIn("up to 74 pF", message)  # 300 ns / (0.8473 x 4800 ohm), an estimate
+        self.assertIn("variant:BASE:bus:SENSOR:SCL", run.evaluated)  # the line with no series resistor is still judged
+        self.assertEqual(indeterminate_subjects(self._series("33R", 50, "b")), {"variant:BASE:bus:SENSOR:SDA"})
+        self.assertEqual(self._series("0R", 75, "c").outcome, Outcome.PASS)   # a link, not a resistance
+        self.assertEqual(failed_subjects(self._series("0R", 80, "d")), {"variant:BASE:bus:SENSOR:SCL", "variant:BASE:bus:SENSOR:SDA"})
+
+    def _buck(self, change):
+        stage = buck.load_stage(EXAMPLE_STAGE, PARTS)
+        change(stage)
+        return {c.ident: c for c in buck.review(stage)}
+
+    def test_a68_ripple_is_not_judged_on_a_sharing_model(self):
+        def unequal_c(s):
+            s["output_capacitors"]["parts"] = [
+                {"refdes": ["C1"], "part": "A", "kind": "polymer", "c_f": 100e-6, "v_rated": 25.0, "esr_ohm": 0.01, "ripple_a_rms": 1.0, "source": "t"},
+                {"refdes": ["C2"], "part": "B", "kind": "polymer", "c_f": 0.1e-6, "v_rated": 25.0, "esr_ohm": 0.01, "ripple_a_rms": 1.0, "source": "t"}]
+
+        check = self._buck(unequal_c)["C-1"]
+        self.assertEqual(check.verdict, buck.VERIFY)  # was OK at "0.73 A each"
+        self.assertIn("how the capacitors share it is not established", check.summary)
+        estimate = buck.ripple_estimate([{"refdes": ["C1"], "c_f": 100e-6, "esr_ohm": 0.01, "ripple_a_rms": 1.0},
+                                         {"refdes": ["C2"], "c_f": 0.1e-6, "esr_ohm": 0.01, "ripple_a_rms": 1.0}], 1.0, 500e3)
+        self.assertGreater(estimate[0][1], 0.99)  # the 100 uF part takes nearly all of the fundamental
+        self.assertLess(estimate[1][1], 0.01)
+        self.assertNotIn("can only lower", buck.to_markdown(buck.load_stage(EXAMPLE_STAGE, PARTS), list(self._buck(lambda s: None).values())))
+
+        def uneven_rating(s):  # the round 9 case: 0.1 A beside 10 A
+            unequal_c(s)
+            s["output_capacitors"]["parts"][0]["ripple_a_rms"] = 0.1
+            s["output_capacitors"]["parts"][1]["ripple_a_rms"] = 10.0
+        self.assertEqual(self._buck(uneven_rating)["C-1"].verdict, buck.VERIFY)
+
+    def test_a69_shunt_heating_at_the_limit_uses_the_peak_not_the_largest_ripple(self):
+        def small_rating(s):
+            s["netlist"]["r_shunt_ohm"]["power_rating_w"] = 2.6
+
+        check = self._buck(small_rating)["I-3"]
+        self.assertEqual(check.verdict, buck.VERIFY)  # was OK on 1.46 W
+        shown = float(dict(check.numbers)["Dissipation held at the current limit, estimate"].split()[0])
+        self.assertGreater(shown, 1.673)  # at least the corner Astra computed; round 11 adds the delay overshoot
+
+    def test_a70_a_rating_that_overflows_is_unreadable(self):
+        self.assertIsNone(parse_volts("9" * 400 + "V"))
+        self.assertIsNone(parse_ohms("9" * 400 + "R"))
+        self.assertIsNone(parse_ohms("9" * 305 + "GR"))  # finite digits, overflow after scaling
+        run = run_one("R-DER-001", build_inputs(self.ws, rated_design("9" * 400 + "V"), config=rated_config()))
+        self.assertEqual(indeterminate_subjects(run), {"refdes:C1"})  # was a pass
+        self.assertIn("cannot read Voltage Rating", run.indeterminates[0].message)
+        self.assertEqual(parse_volts("999V"), 999.0)
+
+    def test_only_declared_non_driving_parts_support_a_definite_no_source(self):
+        def with_part(ref: str, pins: list) -> dict:
+            d = pilot_design()
+            add_part(d, "U10", _pins(("1", "IN", "input"), ("2", "GND", "power_in"), ("3", "VDD", "power_in")))
+            add_part(d, ref, pins)
+            add_net(d, "SENSE", "U10.1", f"{ref}.1")
+            next(n for n in d["nets"] if n["name"] == "GND")["nodes"].append({"refdes": "U10", "pin": "2"})
+            next(n for n in d["nets"] if n["name"] == "+3V3")["nodes"].append({"refdes": "U10", "pin": "3"})
+            if len(pins) == 2:
+                next(n for n in d["nets"] if n["name"] == "GND")["nodes"].append({"refdes": ref, "pin": "2"})
+            return d
+
+        # A two-pin part of unknown class (a diode, a sensor element) may drive: not a definite failure.
+        diode = run_one("R-CONN-002", build_inputs(self.ws, with_part("D9", passive2()), report_rows=None))
+        self.assertIn("net:SENSE", indeterminate_subjects(diode))
+        self.assertIn("D9.1 (passive) may drive", next(r.message for r in diode.indeterminates if r.subject == "net:SENSE"))
+        # A capacitor or a test point is declared as never driving: the input has no source, and fails.
+        for ref, pins in (("C9", passive2()), ("TP9", _pins(("1", None, "passive")))):
+            run = run_one("R-CONN-002", build_inputs(self.ws, with_part(ref, pins), report_rows=None, tag=ref))
+            self.assertIn("net:SENSE", failed_subjects(run), ref)
+        # The class list is a declaration, and part of what a finding rests on.
+        cfg = dict(PILOT_CONFIG, non_driving_prefixes=["C", "TP", "D"])
+        declared = run_one("R-CONN-002", build_inputs(self.ws, with_part("D9", passive2()), config=cfg, report_rows=None, tag="d"))
+        self.assertIn("net:SENSE", failed_subjects(declared))
+        self.assertNotEqual(declared.config_digest, diode.config_digest)
+
+    def test_driver_lost_rule_states_partial_coverage(self):
+        d = pilot_design()
+        add_part(d, "U10", _pins(("1", "IN", "input"), ("2", "GND", "power_in"), ("3", "VDD", "power_in")))
+        add_part(d, "C9", passive2())
+        add_net(d, "ORPHAN", "U10.1", "C9.1")  # an input with no source in any build
+        next(n for n in d["nets"] if n["name"] == "GND")["nodes"] += [{"refdes": "U10", "pin": "2"}, {"refdes": "C9", "pin": "2"}]
+        next(n for n in d["nets"] if n["name"] == "+3V3")["nodes"].append({"refdes": "U10", "pin": "3"})
+        rows = pilot_bom_rows() + [["U10", "1", "X", "FP", "Y", "P", ""], ["C9", "1", "1n", "FP", "Y", "P", ""]]
+        run = run_one("R-VAR-002", build_inputs(self.ws, d, bom_rows=rows))
+        self.assertEqual(run.outcome, Outcome.PASS)
+        self.assertIn("partial coverage:", run.reason)
+        self.assertIn("1 left unjudged", run.reason)
+        self.assertEqual(run_one("R-VAR-002", build_inputs(self.ws, tag="b")).reason, "")  # full coverage: nothing to add
+
+    def test_report_gives_each_layer_its_own_outcome(self):
+        cli = CommandLine("test_list_rules_and_check_coverage")
+        cli.ws = self.ws
+        args, traced, _design, _pins_file = cli._altium()
+        code, out, err = cli._run(["run", *args, *traced, "--out", str(self.ws.root / "runs")])
+        self.assertEqual(code, 2, out + err)
+        run_dir = cli._report_dir(out)
+        report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+        layer1, layer2 = report["layers"]
+        self.assertTrue(layer1["layer"].startswith("Layer 1") and layer2["layer"].startswith("Layer 2"))
+        self.assertEqual((layer1["rules"], layer2["rules"]), (15, 2))
+        self.assertEqual(layer1["label"], "INCOMPLETE")   # R-PORT-001 is unsupported for Altium
+        self.assertEqual(layer1["not_run"], ["R-BOM-005", "R-PORT-001"])
+        self.assertEqual(layer2["not_run"], ["R-DER-001", "R-I2C-001"])  # the draft layer never colours layer 1's row
+        self.assertGreater(layer1["subjects_judged"], 0)
+        self.assertEqual(layer2["subjects_judged"], 0)
+        markdown = (run_dir / "report.md").read_text(encoding="utf-8")
+        self.assertIn("## Outcome by layer", markdown)
+        self.assertIn("| Layer 1: consistency (frozen 1A rules) | **INCOMPLETE** | 15 |", markdown)
+        self.assertIn("a draft layer's results are exploratory", markdown)
+
+    def test_buck_verdicts_do_not_claim_bounds_they_do_not_have(self):
+        checks = self._buck(lambda s: None)
+        self.assertEqual(checks["I-2"].verdict, buck.VERIFY)  # typical saturation at 25 C and a single delay figure
+
+        def guaranteed(s):
+            s["inductor"]["i_sat_min_over_temperature_a"] = {"value": 30.0, "basis": "datasheet", "source": "test"}
+            s["controller"] = dict(s["controller"], t_delay_isns_max_s={"value": 100e-9, "basis": "datasheet", "source": "test"})
+        self.assertEqual(self._buck(guaranteed)["I-2"].verdict, buck.VERIFY)  # still no inductance bound over current
+
+        def with_inductance(s):
+            guaranteed(s)
+            s["inductor"]["l_min_over_current_h"] = {"value": 3.0e-6, "basis": "datasheet", "source": "test"}
+        self.assertEqual(self._buck(with_inductance)["I-2"].verdict, buck.OK)
+
+        def off_frequency(s):
+            s["intent"]["fsw_hz"]["value"] = 1000000.0
+        f1 = self._buck(off_frequency)["F-1"]
+        self.assertEqual(f1.verdict, buck.VERIFY)  # an estimate cannot prove a violation either
+        self.assertIn("suggests a mismatch but does not prove one", f1.summary)
+
+
+# --------------------------------------------------------------------------- review round 11 (A-71 to A-76)
+
+
+class Round11(Base):
+    """Astra's round 11 reproductions, each with a positive control."""
+
+    def _r1(self, design_value: str, bom_value: str, tag: str):
+        d = pilot_design()
+        component(d, "R1")["value"] = design_value
+        rows = [r for r in pilot_bom_rows() if not r[0].startswith("R1")]
+        rows += [["R1", "1", bom_value, "R_0402", "Yageo", "RC", ""], ["R4", "1", "10k", "R_0402", "Yageo", "RC0402-10K", ""]]
+        return run_one("R-BOM-003", build_inputs(self.ws, d, bom_rows=rows, tag=tag))
+
+    def test_a71_numeric_parts_keep_case_and_refuse_what_is_not_read(self):
+        subject = "variant:BASE:refdes:R1"
+        milli_mega = self._r1("4m7Ohm", "4M7Ohm", "a")          # was a pass on case-folded text
+        self.assertEqual(failed_subjects(milli_mega), {subject})
+        self.assertIn("nominal values differ", milli_mega.failures[0].message)
+        detached = self._r1("10m", "10 m H", "b")               # was a pass with the H dropped as stray text
+        self.assertEqual(failed_subjects(detached), {subject})
+        self.assertIn("units differ (ohm vs H)", detached.failures[0].message)
+        contradictory = self._r1("10.5", "10R5F", "c")          # was a pass: R says ohms, F says farads
+        self.assertEqual(indeterminate_subjects(contradictory), {subject})
+        self.assertIn("BOM is not read as a number", contradictory.indeterminates[0].message)
+        for design_value, bom_value in (("4m7Ohm", "4.7 mOhm"), ("4m7", "0.0047"), ("10m", "10 m Ohm"), ("10R5", "10.5")):
+            run = self._r1(design_value, bom_value, "ok" + design_value + bom_value)
+            self.assertIn(subject, run.evaluated, (design_value, bom_value))
+            self.assertEqual(failed_subjects(run) | indeterminate_subjects(run), set(), (design_value, bom_value))
+        # A text that is not a number at all (a part number in the value field of a resistor).
+        same = self._r1("CRCW060310K0FKEA", "CRCW060310K0FKEA", "p")
+        self.assertIn(subject, same.evaluated)
+        self.assertEqual(failed_subjects(same) | indeterminate_subjects(same), set())
+        case_only = compare_values("crcw0603-4m7", "CRCW0603-4M7", ("netlist", "BOM"), expected_unit="ohm", unit_required=True)
+        self.assertIsNone(case_only.match)
+        self.assertIn("differ only in case", case_only.reason)
+        self.assertIs(compare_values("CRCW0603A", "CRCW0603B", expected_unit="ohm", unit_required=True).match, False)
+        # A number a spreadsheet rewrote in exponent notation is read as a number, so the damage is a failure.
+        damaged = compare_values("8853522130151", "8.85352E+12", ("netlist", "BOM"), expected_unit="F", unit_required=True)
+        self.assertIs(damaged.match, False)
+        self.assertEqual(damaged.reason, "nominal values differ")
+        self.assertTrue(values_match("1000", "1.0E+3", expected_unit="ohm", unit_required=True))
+        self.assertFalse(values_match("8853522130151", "8.85352E+12", identifier=True))
+        # Outside a numeric class, an identifier still ignores case.
+        self.assertTrue(values_match("lm5148", "LM5148", identifier=True))
+
+    def test_a71_a_unit_written_apart_is_never_dropped(self):
+        subject = "variant:BASE:refdes:R1"
+        henries = self._r1("4k7 H", "4k7", "a")                 # was a pass with the note "text 'H' not interpreted"
+        self.assertEqual(failed_subjects(henries), {subject})
+        self.assertIn("units differ (H vs ohm)", henries.failures[0].message)
+        both = self._r1("4k7 H", "4k7 H", "b")                  # both sides agree on a unit the class does not have
+        self.assertEqual(failed_subjects(both), {subject})
+        self.assertIn("conflicts with the quantity declared for this part class", both.failures[0].message)
+        left_over = self._r1("10kOhm H", "10k", "c")            # the value has its unit; a second one is left over
+        self.assertEqual(indeterminate_subjects(left_over), {subject})
+        self.assertIn("a unit or prefix written apart from any number ('H')", left_over.indeterminates[0].message)
+        self.assertEqual(failed_subjects(self._r1("10kOhm H", "22k", "d")), {subject})  # a difference is still a failure
+        for design_value, bom_value in (("4k7 Ohm", "4.7k"), ("4R7 Ohm", "4.7"), ("10k 0402", "10k"), ("10k 1%", "10 k Ohm")):
+            run = self._r1(design_value, bom_value, "ok" + design_value + bom_value)
+            self.assertIn(subject, run.evaluated, (design_value, bom_value))
+            self.assertEqual(failed_subjects(run) | indeterminate_subjects(run), set(), (design_value, bom_value))
+        # Outside a numeric class the text is compared whole, so nothing is joined or dropped.
+        self.assertTrue(values_match("4N25 A", "4n25 a", identifier=True))
+        self.assertFalse(values_match("4N25 A", "4N25", identifier=True))
+
+    def test_a72_a_part_is_not_powered_from_its_own_output(self):
+        d = pilot_design()
+        move_node(d, "U1.1", "+3V3")  # the regulator's VIN, typed power_in, on its own output
+        run = run_one("R-CONN-002", build_inputs(self.ws, d))
+        self.assertIn("net:RESET_N", indeterminate_subjects(run))  # was a pass: "+3V3 from U1, fed from GND"
+        self.assertIn("supply input pin U1.1 is on +3V3, a rail this part supplies",
+                      next(r.message for r in run.indeterminates if r.subject == "net:RESET_N"))
+        self.assertFalse(run_one("R-VAR-002", build_inputs(self.ws, d, tag="v")).subject_passed("variant:BASE:net:RESET_N"))
+        # Positive control: the regulator as drawn.
+        self.assertIn("net:RESET_N", run_one("R-CONN-002", build_inputs(self.ws, tag="ok")).evaluated)
+        # A second, untyped pin of the source on its own rail (a sense pin) is not assumed to be an output.
+        d = pilot_design()
+        component(d, "U1")["pins"].append({"number": "5", "name": "SENSE", "type": "passive"})
+        next(n for n in d["nets"] if n["name"] == "+3V3")["nodes"].append({"refdes": "U1", "pin": "5"})
+        sense = run_one("R-CONN-002", build_inputs(self.ws, d, tag="s"))
+        self.assertIn("passive pin U1.5 is on +3V3, a rail this part supplies, and may be an input",
+                      next(r.message for r in sense.indeterminates if r.subject == "net:RESET_N"))
+        # The engineer's statement of what the source needs settles it.
+        rails = [dict(s, supplied_from=["VIN", "GND"]) if s["net"] == "+3V3" else s for s in PILOT_CONFIG["supply_nets"]]
+        stated = run_one("R-CONN-002", build_inputs(self.ws, d, config=dict(PILOT_CONFIG, supply_nets=rails), tag="t"))
+        self.assertIn("net:RESET_N", stated.evaluated)
+
+    def test_a73_one_net_per_identifier(self):
+        good = edif_text(pilot_design())
+        self.assertEqual(good.count("(Net I2C_SCL"), 1)
+        with self.assertRaises(EdifError) as caught:  # two nets under the identifier I2C_SDA, with different names
+            parse_altium_edif(good.replace("(Net I2C_SCL", '(Net (rename I2C_SDA "I2C_SCL")'))
+        self.assertIn("net identifier 'i2c_sda' is used twice", str(caught.exception))
+        with self.assertRaises(EdifError) as caught:  # identifiers differ only in case: the same identifier in EDIF
+            parse_altium_edif(good.replace("(Net I2C_SCL", "(Net i2c_sda"))
+        self.assertIn("net identifier 'i2c_sda' is used twice", str(caught.exception))
+        with self.assertRaises(EdifError) as caught:  # two identifiers, one display name
+            parse_altium_edif(good.replace("(Net I2C_SCL", '(Net (rename OTHER "I2C_SDA")'))
+        self.assertIn("net 'I2C_SDA' appears twice", str(caught.exception))
+        self.assertEqual(len(parse_altium_edif(good).nets), 11)  # positive control
+
+    def _buck(self, change):
+        stage = buck.load_stage(EXAMPLE_STAGE, PARTS)
+        change(stage)
+        return {c.ident: c for c in buck.review(stage)}
+
+    def test_a74_ripple_is_never_called_within_limits(self):
+        parts = [{"refdes": ["C1"], "ripple_a_rms": 2.0, "esr_ohm": 0.01, "c_f": 1e-4, "kind": "polymer"},
+                 {"refdes": ["C2"], "ripple_a_rms": 2.0, "esr_ohm": 0.01, "c_f": 1e-4, "kind": "polymer"}]
+        check = buck.ripple_check("C-1", "t", parts, 1.0, 500e3, 0.8, [], [])
+        self.assertEqual(check.verdict, buck.VERIFY)  # was OK: 1 A total against two 2 A ratings
+        self.assertIn("the current in one capacitor is not bounded by the total", check.summary)
+        self.assertIn("is within 80% of the smallest capacitor rating", check.summary)
+        self.assertNotIn("however they share it", check.summary)
+        self.assertIn("above 80%", buck.ripple_check("C-1", "t", parts, 5.0, 500e3, 0.8, [], []).summary)
+        missing = [dict(parts[0]), {"refdes": ["C2"], "ripple_a_rms": None, "kind": "mlcc", "c_f": 1e-5}]
+        self.assertEqual(buck.ripple_check("C-1", "t", missing, 1.0, 500e3, 0.8, [], []).verdict, buck.CANNOT)
+        # The estimate divides by complex admittance: equal parts take half each, and the shares of
+        # a resistive and a reactive branch add to more than the total, as phasors do.
+        self.assertAlmostEqual(buck.ripple_estimate(parts, 1.0, 500e3)[0][1], 0.5)
+        mixed = buck.ripple_estimate([{"refdes": ["C1"], "ripple_a_rms": 2.0, "esr_ohm": 1.0, "c_f": 1.0},
+                                      {"refdes": ["C2"], "ripple_a_rms": 2.0, "esr_ohm": 1e-6, "c_f": 1 / (2 * 3.141592653589793 * 500e3)}],
+                                     1.0, 500e3)
+        self.assertAlmostEqual(mixed[0][1], 2 ** -0.5, places=3)  # 1 ohm resistive beside 1 ohm capacitive
+        self.assertAlmostEqual(mixed[1][1], 2 ** -0.5, places=3)
+        self.assertEqual(self._buck(lambda s: None)["C-1"].verdict, buck.VERIFY)
+
+    def test_a75_shunt_power_judges_full_load_and_does_not_bound_the_limit_without_a_maximum_delay(self):
+        def heavy_load(s):
+            s["intent"]["iout_max_a"]["value"] = 50.0
+
+        heavy = self._buck(heavy_load)["I-3"]
+        self.assertEqual(heavy.verdict, buck.FINDING)  # was OK beside "7.58 W at full load ... in a 3 W part"
+        self.assertIn("so that operating point is not reachable (see I-1)", heavy.summary)
+        normal = self._buck(lambda s: None)["I-3"]
+        self.assertEqual(normal.verdict, buck.VERIFY)  # no maximum comparator delay on record
+        self.assertIn("an estimate; not on record: a maximum comparator delay, a lower bound on inductance "
+                      "over the current excursion", normal.summary)
+
+        def established(s):
+            s["controller"] = dict(s["controller"], t_delay_isns_max_s={"value": 100e-9, "basis": "datasheet", "source": "test"},
+                                   fsw_bounds_hz={"min": 480e3, "typ": 520e3, "max": 560e3, "source": "test"})
+            s["inductor"]["l_min_over_current_h"] = {"value": 4.7e-6 * 0.8, "basis": "datasheet", "source": "test"}
+            s["netlist"]["r_shunt_ohm"]["power_rating_w"] = 5.0
+
+        bounded = self._buck(established)["I-3"]
+        self.assertEqual(bounded.verdict, buck.OK)
+
+        # A maximum delay alone is not a bound: the inductance at the bottom of its tolerance band is a
+        # zero-current figure, and the overshoot grows as the core saturates.
+        def delay_only(s):
+            established(s)
+            del s["inductor"]["l_min_over_current_h"]
+
+        unbounded = self._buck(delay_only)["I-3"]
+        self.assertEqual(unbounded.verdict, buck.VERIFY)
+        self.assertIn("an estimate; not on record: a lower bound on inductance over the current excursion", unbounded.summary)
+        self.assertIn("Dissipation held at the current limit, estimate", dict(unbounded.numbers))
+        # Ipeak = Vcs,max / R + (Vin,max / L,min) x tdelay,max, each term at the worse end of the 1% resistor.
+        over = 60.0 / (4.7e-6 * 0.8) * 100e-9
+        bound = 0.073 ** 2 / (0.003 * 0.99) + 2 * 0.073 * over + over ** 2 * (0.003 * 1.01)
+        self.assertIn(f"{bound:.2f} W", dict(bounded.numbers)["Dissipation held at the current limit, upper bound"])
+
+        def small_part(s):
+            established(s)
+            s["netlist"]["r_shunt_ohm"]["power_rating_w"] = 2.6
+        self.assertEqual(self._buck(small_part)["I-3"].verdict, buck.VERIFY)  # the round 10 case: above 60% of 2.6 W
+
+    def test_a76_a_verdict_carries_the_quality_of_what_it_rests_on(self):
+        checks = self._buck(lambda s: None)
+        for ident in ("D-1", "L-2", "I-1", "Q-2"):  # each was OK on the estimated frequency or typical figures
+            self.assertEqual(checks[ident].verdict, buck.VERIFY, ident)
+        self.assertIn("estimated switching frequency, which is not a guaranteed bound", checks["D-1"].summary)
+        self.assertIn("typical values at 25 C", checks["L-2"].summary)
+        self.assertIn("nominal design guidance", checks["L-1"].title)
+
+        def established(s):
+            s["controller"] = dict(s["controller"], fsw_bounds_hz={"min": 480e3, "typ": 520e3, "max": 560e3, "source": "test"})
+            s["inductor"]["i_sat_min_over_temperature_a"] = {"value": 24.0, "basis": "datasheet", "source": "test"}
+            s["mosfet"] = dict(s["mosfet"], qg_c=dict(s["mosfet"]["qg_c"], at_vgs_v=5.0))
+
+        sure = self._buck(established)
+        for ident in ("D-1", "L-2", "I-1", "Q-2"):
+            self.assertEqual(sure[ident].verdict, buck.OK, ident)
+        # A finding is never softened by the cap: a limit that is broken on the estimate is still reported.
+        def too_small(s):
+            s["netlist"]["r_shunt_ohm"]["value"] = 0.005
+        self.assertEqual(self._buck(too_small)["I-1"].verdict, buck.FINDING)
+        markdown = buck.to_markdown(buck.load_stage(EXAMPLE_STAGE, PARTS), list(checks.values()))
+        self.assertIn("An OK here is a static or nominal comparison on the stated inputs", markdown)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

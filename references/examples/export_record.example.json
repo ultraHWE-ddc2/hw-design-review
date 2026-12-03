@@ -1,0 +1,13 @@
+{
+  "snapshot_id": "PDM-PCB1234-REV-B-0007",
+  "design_revision": "B",
+  "ecad_tool": "<ECAD tool name>",
+  "ecad_tool_version": "<version>",
+  "export_settings": "netlist: <format>, hierarchical names on; BOM: <template>; connectivity report: <report name>",
+  "exported_at": "2026-11-16T14:05:00+00:00",
+  "files": {
+    "netlist": "<sha256 of the raw netlist file>",
+    "bom:BASE": "<sha256 of the BASE variant BOM CSV>",
+    "connectivity_report": "<sha256 of the connectivity report CSV>"
+  }
+}

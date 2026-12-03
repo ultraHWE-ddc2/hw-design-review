@@ -1,0 +1,211 @@
+{
+  "schema": "hwreview.stage.buck/1",
+  "_about": "Example stage description for the buck design-calculation review. Not a real board.",
+  "circuit": "Example 12 V, 10 A synchronous buck: LM5148-Q1 controller, two IAUCN10S7L040, 4.7 uH, 3 mohm shunt",
+  "intent": {
+    "vin_min_v": {
+      "value": 18.0,
+      "basis": "assumption",
+      "source": "example requirement"
+    },
+    "vin_nom_v": {
+      "value": 28.0,
+      "basis": "assumption",
+      "source": "example requirement"
+    },
+    "vin_max_v": {
+      "value": 60.0,
+      "basis": "assumption",
+      "source": "example requirement"
+    },
+    "vout_v": {
+      "value": 12.0,
+      "basis": "assumption",
+      "source": "example requirement"
+    },
+    "iout_max_a": {
+      "value": 10.0,
+      "basis": "assumption",
+      "source": "example requirement"
+    },
+    "fsw_hz": {
+      "value": 500000.0,
+      "basis": "assumption",
+      "source": "example requirement"
+    }
+  },
+  "policy": {
+    "_note": "No derating policy was supplied. These are placeholders so the check can run; replace them with the approved policy.",
+    "mlcc_voltage_ratio_max": {
+      "value": 0.8,
+      "basis": "assumption",
+      "source": "placeholder"
+    },
+    "polymer_voltage_ratio_max": {
+      "value": 0.8,
+      "basis": "assumption",
+      "source": "placeholder"
+    },
+    "electrolytic_voltage_ratio_max": {
+      "value": 0.8,
+      "basis": "assumption",
+      "source": "placeholder"
+    },
+    "mosfet_vds_ratio_max": {
+      "value": 0.8,
+      "basis": "assumption",
+      "source": "placeholder"
+    },
+    "ripple_current_ratio_max": {
+      "value": 0.8,
+      "basis": "assumption",
+      "source": "placeholder"
+    },
+    "resistor_power_ratio_max": {
+      "value": 0.6,
+      "basis": "assumption",
+      "source": "placeholder; no temperature or mounting basis stated"
+    }
+  },
+  "netlist": {
+    "r_fb_top_ohm": {
+      "value": 140000.0,
+      "tol": 0.01,
+      "part": "R1 140 k",
+      "basis": "library",
+      "source": "output to FB"
+    },
+    "r_fb_bottom_ohm": {
+      "value": 10000.0,
+      "tol": 0.01,
+      "part": "R2 10 k",
+      "basis": "library",
+      "source": "FB to ground"
+    },
+    "r_rt_ohm": {
+      "value": 41200.0,
+      "tol": 0.01,
+      "part": "R3 41.2 k",
+      "basis": "library",
+      "source": "RT to ground"
+    },
+    "r_shunt_ohm": {
+      "value": 0.003,
+      "tol": 0.01,
+      "part": "R4 3 mohm",
+      "power_rating_w": 3.0,
+      "basis": "library",
+      "source": "between the inductor and the output"
+    },
+    "pg_pullup": {
+      "rail_v": 5.0,
+      "part": "R5 100 k",
+      "basis": "netlist",
+      "source": "PG pulled up to the controller's VDDA"
+    },
+    "vccx_rail_v": {
+      "value": 0.0,
+      "part": "tied to ground",
+      "basis": "netlist",
+      "source": "VCCX unused"
+    },
+    "mode_straps": {
+      "to_vdda": "R6",
+      "to_gnd": "R7",
+      "basis": "netlist",
+      "source": "PFM/SYNC: R6 to VDDA, R7 to ground",
+      "fitted_by_build": {
+        "example build": [
+          "R6"
+        ]
+      }
+    },
+    "nc_pins_unconnected": {
+      "pins": [],
+      "basis": "netlist",
+      "source": "all NC pins are tied to the ground pad"
+    },
+    "en_network": {
+      "r_top_ohm": 100000.0,
+      "r_bottom_ohm": 10000.0,
+      "c_f": null,
+      "basis": "netlist",
+      "source": "EN: 100 k from the input, 10 k to ground, 1% resistors",
+      "tol": 0.01
+    }
+  },
+  "controller": {
+    "record": "LM5148-Q1",
+    "part": "U1 LM5148QRGYRQ1"
+  },
+  "inductor": {
+    "record": "IHLP6767GZER4R7M5A",
+    "part": "L1 IHLP6767GZER4R7M5A"
+  },
+  "mosfet": {
+    "record": "IAUCN10S7L040",
+    "part": "Q1, Q2 IAUCN10S7L040"
+  },
+  "output_capacitors": {
+    "rail": "12 V output",
+    "parts": [
+      {
+        "refdes": [
+          "C1",
+          "C2"
+        ],
+        "record": "EEHZK1E471P"
+      },
+      {
+        "refdes": [
+          "C3",
+          "C4",
+          "C5"
+        ],
+        "part": "22 uF 25 V X7R 1210",
+        "kind": "mlcc",
+        "c_f": 2.2e-05,
+        "v_rated": 25.0,
+        "esr_ohm": null,
+        "ripple_a_rms": null,
+        "basis": "library",
+        "source": "library description; DC-bias curve not obtained"
+      }
+    ]
+  },
+  "input_capacitors": {
+    "rail": "input",
+    "shared_with": "nothing else",
+    "parts": [
+      {
+        "refdes": [
+          "C6",
+          "C7",
+          "C8",
+          "C9"
+        ],
+        "part": "10 uF 100 V X7S 1210",
+        "kind": "mlcc",
+        "c_f": 1e-05,
+        "v_rated": 100.0,
+        "ripple_a_rms": null,
+        "on_buck_sheet": true,
+        "basis": "library",
+        "source": "library description"
+      },
+      {
+        "refdes": [
+          "C10"
+        ],
+        "part": "100 uF 63 V aluminium electrolytic",
+        "kind": "aluminium electrolytic",
+        "c_f": 0.0001,
+        "v_rated": 63.0,
+        "ripple_a_rms": null,
+        "on_buck_sheet": true,
+        "basis": "library",
+        "source": "library description"
+      }
+    ]
+  }
+}

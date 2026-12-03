@@ -1,0 +1,49 @@
+{
+  "schema": "hwreview.part/1",
+  "mpn": "IHLP6767GZER3R3M5A",
+  "manufacturer": "Vishay",
+  "kind": "inductor",
+  "datasheet": {
+    "title": "IHLP-6767GZ-5A automotive inductors",
+    "revision": "document 34319",
+    "url": "https://www.vishay.com/docs/34319/ihlp-6767gz-5a.pdf"
+  },
+  "extracted_by": "model (Claude), from the document named in each value's source",
+  "extracted_on": "2026-11-30",
+  "verified_by": null,
+  "note": "",
+  "values": {
+    "l_h": {
+      "value": 3.3e-06,
+      "tol": 0.2,
+      "basis": "datasheet",
+      "source": "Vishay doc 34319, standard electrical specifications"
+    },
+    "dcr_ohm": {
+      "typ": 0.00306,
+      "max": 0.00327,
+      "basis": "datasheet",
+      "source": "Vishay doc 34319, DCR at 25 C"
+    },
+    "i_heat_a": {
+      "value": 32.2,
+      "basis": "datasheet",
+      "source": "Vishay doc 34319 note 1: DC current for approximately 40 C rise"
+    },
+    "i_sat_20pct_a": {
+      "value": 32.0,
+      "basis": "datasheet",
+      "source": "Vishay doc 34319 note 2: DC current at which inductance drops approximately 20%, 25 C ambient"
+    },
+    "i_sat_30pct_a": {
+      "value": 40.0,
+      "basis": "datasheet",
+      "source": "Vishay doc 34319 note 3: DC current at which inductance drops approximately 30%, 25 C ambient"
+    },
+    "v_rated_v": {
+      "value": 75.0,
+      "basis": "datasheet",
+      "source": "Vishay doc 34319: rated operating voltage across inductor"
+    }
+  }
+}

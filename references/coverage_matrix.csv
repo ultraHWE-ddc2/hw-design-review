@@ -1,0 +1,72 @@
+check_id,domain,check,increment,automation,rule_id,covered_until_built_by,owner_role
+C-001,Foundation,Parser connectivity matches an independent ECAD connectivity report,1A,automated,R-VAL-001,,Design engineer
+C-002,Netlist,Single-pin and empty nets,1A,automated,R-CONN-001,,Design engineer
+C-003,Netlist,Logic inputs with no source,1A,automated,R-CONN-002,,Design engineer
+C-004,Netlist,Unconnected pins without a no-connect marker,1A,automated,R-CONN-003,,Design engineer
+C-005,Netlist,Near-duplicate net names,1A,automated,R-NAME-001,,Design engineer
+C-006,Netlist,Ports that connect to nothing outside their sheet,1A,automated,R-PORT-001,,Design engineer
+C-007,Netlist/BOM,Reference designators agree between netlist and BOM,1A,automated,R-BOM-001,,Design engineer
+C-008,Netlist/BOM,BOM quantity matches the designator count,1A,automated,R-BOM-002,,Design engineer
+C-009,Netlist/BOM,Component value agrees between netlist and BOM,1A,automated,R-BOM-003,,Design engineer
+C-010,Netlist/BOM,Footprint agrees between netlist and BOM,1A,automated,R-BOM-004,,Design engineer
+C-011,Netlist/BOM,Schematic DNP agrees with the BOM,1A,automated,R-BOM-005,,Design engineer
+C-012,Netlist/BOM,Every BOM line has a manufacturer part number,1A,automated,R-BOM-006,,Component engineering
+C-013,Variants,Nets left with one pin once DNP parts are removed,1A,automated,R-VAR-001,,Design engineer
+C-014,Variants,Inputs that lose their only source once DNP parts are removed,1A,automated,R-VAR-002,,Design engineer
+C-015,Variants,Option groups fitted as declared,1A,automated,R-VAR-003,,Design engineer
+C-101,Netlist,Power and ground pins on the correct rail (from part cards),1B,deferred,,Peer schematic review: power pin audit,Design engineer
+C-102,Netlist,Decoupling present per each device's datasheet requirement,1B,deferred,,Peer schematic review: decoupling audit,Design engineer
+C-103,Netlist,"Pin function for the exact package: straps, boot pins, exposed pad, do-not-connect",1B,deferred,,Peer schematic review against datasheets,Design engineer
+C-104,Netlist,"Logic-level compatibility: guaranteed VOH/VIH and VOL/VIL, recommended operating conditions, absolute maximum, powered-off limits",1B,deferred,,Peer schematic review: interface audit,Design engineer
+C-105,Netlist,"Open-drain pull-ups on SMBus, reset and enable lines, and I2C pull-ups on buses not declared",1B,deferred,,Peer schematic review: bus pull-up calculation in the DS,Design engineer
+C-120,Netlist,"I2C pull-up resistance against sink current and rise time, per declared bus and variant",1B,automated,R-I2C-001,,Design engineer
+C-106,Netlist/BOM,"First-pass ratings other than capacitor voltage: regulator output vs rail, resistor power, per-technology capacitor limits",1B,deferred,,DS derating table (hw-ds-authoring),Design engineer
+C-121,Netlist/BOM,Capacitor voltage across its terminals against rating and the declared derating limit,1B,automated,R-DER-001,,Design engineer
+C-107,Netlist/BOM,"MPN matches schematic value, footprint and pin count",1B,deferred,,Component engineering BOM review,Component engineering
+C-108,Field interfaces,"Protection on field pins: return path, clamp voltage at pulse current, energy rating",1B,deferred,,Peer schematic review: interface protection audit,Design engineer
+C-109,Requirements,Requirements traceability to circuits (model-assisted),1B,engineer-assisted,,Requirements trace in the DS,Systems engineer
+C-110,EMI,"Qualitative MIL-STD-461 design checklist: filter architecture, noisy-current paths, chassis and shield strategy",1B,deferred,,EMC design review,EMC engineer
+C-201,Power,Sequencing and shutdown,Later,deferred,,Power design review and bench bring-up,Design engineer
+C-202,Power,Reverse current and back-powering,Later,deferred,,Peer schematic review,Design engineer
+C-203,Power,Inrush and hot-plug,Later,deferred,,Power design calculations in the DS,Design engineer
+C-204,Power,"UVLO, OVP and current-limit tolerances",Later,deferred,,Power design calculations in the DS,Design engineer
+C-205,Power,MOSFET safe operating area and gate limits,Skill 3,deferred,,DS derating table,Design engineer
+C-206,Power,Magnetics saturation,Later,deferred,,Power design calculations in the DS,Design engineer
+C-207,Power,Capacitor ripple current and DC-bias derating,Skill 3,deferred,,DS derating table,Design engineer
+C-208,Power,Feedback and loop-stability evidence,Later,deferred,,Simulation or bench loop measurement,Design engineer
+C-301,RF and clock,Bias and DC paths,Later,deferred,,RF design review,RF engineer
+C-302,RF and clock,Termination and impedance intent,Later,deferred,,RF design review and layout review,RF engineer
+C-303,RF and clock,"Input, compression and power-handling limits",Later,deferred,,RF link budget,RF engineer
+C-304,RF and clock,"Gain, noise and linearity budgets",Later,deferred,,RF link budget,RF engineer
+C-305,RF and clock,"Clock amplitude, jitter and reference requirements",Later,deferred,,Clock tree analysis,Design engineer
+C-401,FPGA and processor,Bank voltages and I/O standards,Later,deferred,,FPGA pin-planning review,FPGA engineer
+C-402,FPGA and processor,"Configuration, JTAG and boot straps",Later,deferred,,Peer schematic review,FPGA engineer
+C-403,FPGA and processor,Reset timing,Later,deferred,,Peer schematic review and bring-up,Design engineer
+C-404,FPGA and processor,FPGA pin report reconciliation,Later,deferred,,FPGA pin-planning review,FPGA engineer
+C-405,FPGA and processor,Powered-off I/O behaviour,Later,deferred,,Peer schematic review,Design engineer
+C-406,FPGA and processor,Memory termination and timing constraints,Later,deferred,,SI analysis,SI engineer
+C-501,Sensor and analog,Input common-mode range and output swing,Later,deferred,,Analog design review,Design engineer
+C-502,Sensor and analog,Bias-current paths,Later,deferred,,Analog design review,Design engineer
+C-503,Sensor and analog,ADC acquisition and drive requirements,Later,deferred,,Analog design review,Design engineer
+C-504,Sensor and analog,Reference loading,Later,deferred,,Analog design review,Design engineer
+C-505,Sensor and analog,Accuracy and noise budgets,Later,deferred,,Error budget in the DS,Design engineer
+C-506,Sensor and analog,Anti-aliasing,Later,deferred,,Analog design review,Design engineer
+C-507,Sensor and analog,Open and short sensor faults,Later,deferred,,FMEA or design review,Design engineer
+C-601,Field interfaces,Harness and mating-pin mapping,Later,deferred,,Interface control document review,Systems engineer
+C-602,Field interfaces,Common-mode and ground offsets,Later,deferred,,Interface design review,Design engineer
+C-603,Field interfaces,Isolation boundaries,Later,deferred,,Interface design review,Design engineer
+C-604,Field interfaces,Protection coordination,Later,deferred,,Interface design review,Design engineer
+C-605,Field interfaces,Fail-safe bias and termination,Later,deferred,,Interface design review,Design engineer
+C-606,Field interfaces,Shield and chassis intent,Skill 4,deferred,,EMC design review,EMC engineer
+C-607,Field interfaces,Connector current and fault exposure,Skill 3,deferred,,DS derating table,Design engineer
+C-701,Sourcing,"Stock, lead time and lifecycle status",Skill 2,deferred,,Component engineering review,Component engineering
+C-702,Sourcing,Authorized-source evidence for counterfeit avoidance,Skill 2,deferred,,Purchasing system of record,Supply chain
+C-703,Sourcing,"Qualification: temperature range, grade, finish and tin whisker",Skill 2,deferred,,Component engineering review,Component engineering
+C-704,Sourcing,Export classification and contract compliance (routed to owner),Skill 2,deferred,,Export control review,Export control
+C-705,Sourcing,Alternates re-checked as substitutions in a specific variant,Skill 2,deferred,,Component engineering review,Component engineering
+C-801,Reliability,Derating against the approved policy,Skill 3,deferred,,DS derating table,Design engineer
+C-802,Reliability,MIL-HDBK-217F failure rates and MTBF,Skill 3,deferred,,Reliability prediction by reliability engineering,Reliability engineering
+C-901,EMI,Conducted and radiated emissions risk by contractual MIL-STD-461 revision,Skill 4,deferred,,EMC design review and pre-compliance scan,EMC engineer
+C-902,EMI,Susceptibility requirements (CS and RS),Later,deferred,,EMC test plan,EMC engineer
+C-111,Netlist,Reset and default state of pins declared as sources in declared_sources (R-CONN-002 treats undeclared bidirectional and tri-state pins as conditional),1B,deferred,,Peer schematic review: reset-state audit against datasheets,Design engineer
+C-112,Variants,Each variant definition in the ECAD tool reconciles with that variant's BOM,Later,deferred,,BOM review against the Altium variant manager,Design engineer

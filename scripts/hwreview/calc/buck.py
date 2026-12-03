@@ -1,0 +1,684 @@
+"""Design-calculation review of a synchronous buck stage.
+
+Run:  python -I scripts/hwreview_cli.py calc-buck --stage stage.json --parts parts_library --out review.md
+
+This is the third layer of the review and a trial: one topology, one
+controller family. It is not part of the rule list, writes no findings to the
+register and does not affect a run's label.
+
+Two kinds of input, kept apart:
+
+* a **stage description** (board-specific): the design intent, the derating
+  limits, and what the netlist shows around the controller. Each value names
+  its source (netlist, library parameter, block diagram, or an assumption to
+  be replaced);
+* **part records** from the parts library (reusable across boards): the
+  numbers the checks need from each datasheet, each with the section it came
+  from. A record is marked unverified until an engineer has checked it, and
+  the review lists the unverified records it used.
+
+All arithmetic is done here. A check returns one of four verdicts:
+
+    FINDING        the numbers break a stated limit or rule
+    VERIFY         the numbers are inside the typical case but not the worst
+                   case, or the rule depends on something this script cannot see
+    OK             inside the stated limit, with the margin shown
+    CANNOT JUDGE   a needed input was not available; nothing is assumed
+
+Formulas are the standard continuous-conduction buck relations. Where a rule
+comes from the controller datasheet, the check says which section.
+Standard library only.
+"""
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..jsonio import loads as strict_loads
+
+STAGE_SCHEMA = "hwreview.stage.buck/1"
+PART_SCHEMA = "hwreview.part/1"
+
+
+class StageError(ValueError):
+    """The stage description or a part record it names cannot be used."""
+
+
+def load_stage(stage_path: str | Path, parts_dir: str | Path) -> dict:
+    """Read a stage description and fill in every ``{"record": "<MPN>"}`` from the parts library.
+
+    A record's values are merged under the entry that names it; keys the stage
+    states itself (``part``, ``refdes``) are kept. The names of the records
+    used, with who verified each, are returned under ``_records``.
+    """
+    try:
+        stage = strict_loads(Path(stage_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:  # ValueError: not JSON, or a number that is not finite
+        raise StageError(f"{stage_path}: cannot read stage description: {exc}") from exc
+    if not isinstance(stage, dict) or stage.get("schema") != STAGE_SCHEMA:
+        raise StageError(f"{stage_path}: schema must be {STAGE_SCHEMA!r}")
+    records: dict[str, str | None] = {}
+    overrides: list[str] = []
+
+    def fill(entry: dict) -> dict:
+        name = entry.get("record")
+        if name is None:
+            return entry
+        path = Path(parts_dir) / f"{name}.json"
+        try:
+            record = strict_loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise StageError(f"part record {name!r} not usable ({path}): {exc}") from exc
+        if record.get("schema") != PART_SCHEMA or not isinstance(record.get("values"), dict):
+            raise StageError(f"part record {name!r}: schema must be {PART_SCHEMA!r} with a values object")
+        records[name] = record.get("verified_by")
+        # A value the stage states over the record's is an override: it is listed, and it does not
+        # carry the record's verification.
+        overrides.extend(f"{name}: {key}" for key in entry if key in record["values"])
+        return {**record["values"], **entry, "part": entry.get("part", name)}
+
+    for key in ("controller", "inductor", "mosfet"):
+        if not isinstance(stage.get(key), dict):
+            raise StageError(f"{stage_path}: {key} is required")
+        stage[key] = fill(stage[key])
+    for key in ("output_capacitors", "input_capacitors"):
+        if not isinstance(stage.get(key), dict) or not isinstance(stage[key].get("parts"), list):
+            raise StageError(f"{stage_path}: {key}.parts is required")
+        stage[key]["parts"] = [fill(part) for part in stage[key]["parts"]]
+    stage["_records"] = records
+    stage["_overrides"] = overrides
+    return stage
+
+FINDING, VERIFY, OK, CANNOT = "FINDING", "VERIFY", "OK", "CANNOT JUDGE"
+ORDER = {FINDING: 0, VERIFY: 1, CANNOT: 2, OK: 3}
+
+
+@dataclass
+class Check:
+    ident: str
+    title: str
+    verdict: str
+    summary: str
+    numbers: list[tuple[str, str]] = field(default_factory=list)  # (quantity, value with unit)
+    basis: list[str] = field(default_factory=list)  # formulas and rule sources
+    action: str = ""
+
+
+def val(entry: dict, key: str = "value") -> float:
+    return float(entry[key])
+
+
+def duty(vout: float, vin: float) -> float:
+    return vout / vin
+
+
+def ripple_pp(vout: float, vin: float, inductance: float, fsw: float) -> float:
+    """Peak-to-peak inductor ripple current: Vout (1 - D) / (L fsw)."""
+    return vout * (1.0 - duty(vout, vin)) / (inductance * fsw)
+
+
+def fmt(x: float, unit: str, digits: int = 3) -> str:
+    return f"{x:.{digits}g} {unit}"
+
+
+def voltage_limit(policy: dict, kind: str) -> float:
+    """The derating limit that applies to one capacitor technology."""
+    key = ("mlcc_voltage_ratio_max" if kind == "mlcc" else
+           "polymer_voltage_ratio_max" if "polymer" in kind else "electrolytic_voltage_ratio_max")
+    return val(policy[key])
+
+
+def ripple_estimate(parts: list[dict], total_rms: float, fsw: float) -> list[tuple[dict, float, float]]:
+    """An ESTIMATE of the ripple current in each capacitor: [(part entry, current in each, its rating)].
+
+    Each capacitor with an ESR, a capacitance and a ripple rating on record is
+    taken as a series R-C at the switching frequency, and the total is divided
+    by complex admittance. It is not a bound in either direction: harmonics,
+    inductance, tolerances and the capacitors left out all move the real
+    split, and with inductance a branch can carry more than the total (A-68,
+    A-74). It is shown to help the engineer and supports no verdict.
+    """
+    known = [c for c in parts if c.get("esr_ohm") and c.get("ripple_a_rms") and c.get("c_f")]
+    if not known:
+        return []
+    omega = 2 * math.pi * fsw
+
+    def admittance(c: dict) -> complex:
+        return 1 / complex(c["esr_ohm"], -1 / (omega * c["c_f"]))
+
+    total = sum(len(c["refdes"]) * admittance(c) for c in known)
+    return [(c, total_rms * abs(admittance(c) / total), c["ripple_a_rms"]) for c in known]
+
+
+def ripple_check(ident: str, title: str, parts: list[dict], total_rms: float, fsw: float, limit: float,
+                 extra_numbers: list[tuple[str, str]], extra_basis: list[str]) -> "Check":
+    """Compare capacitor ripple current with ratings, without claiming a bound.
+
+    The current in one capacitor of a parallel bank is not bounded by the
+    total: between branches of opposite reactance a circulating current can
+    exceed it many times over (A-74). Nothing in the part records rules that
+    out, so this check never returns OK. It returns CANNOT JUDGE when ratings
+    are missing and VERIFY otherwise, saying how the total compares with the
+    smallest rating as a nominal figure.
+    """
+    unrated = [c for c in parts if not c.get("ripple_a_rms")]
+    rated = [c for c in parts if c.get("ripple_a_rms")]
+    numbers = [("Ripple current in total, from the converter waveform", f"{total_rms:.2f} A rms")] + extra_numbers
+    names = lambda c: ", ".join(c["refdes"][:3]) + (" ..." if len(c["refdes"]) > 3 else "")  # noqa: E731
+    if not rated:
+        return Check(ident, title, CANNOT,
+                     f"The capacitors carry about {total_rms:.1f} A rms in total, and none has a ripple-current rating on record.",
+                     numbers, ["Irms from the ideal converter waveform"] + extra_basis,
+                     "Needs a ripple-current rating for each capacitor.")
+    smallest = min(c["ripple_a_rms"] for c in rated)
+    estimate = ripple_estimate(parts, total_rms, fsw)
+    numbers.append(("Smallest ripple rating among the rated capacitors", f"{smallest:g} A rms"))
+    numbers += [(f"Estimate for each of {names(c)}", f"{each:.2f} A rms against a {rating:g} A rating") for c, each, rating in estimate]
+    basis = ["Irms from the ideal converter waveform; other contributors to the rail's ripple are not included",
+             "The per-capacitor figures are an estimate (series R-C at the switching frequency, shared by complex "
+             "admittance), not a bound: harmonics, inductance, tolerances and capacitors without data are not included, "
+             "and a current circulating between capacitors can exceed the total"] + extra_basis
+    if unrated:
+        return Check(ident, title, CANNOT,
+                     f"The capacitors carry about {total_rms:.1f} A rms in total. {sum(len(c['refdes']) for c in unrated)} of "
+                     f"{sum(len(c['refdes']) for c in parts)} have no ripple-current rating on record, so they cannot be "
+                     "judged, and how the current is shared is not established.", numbers, basis,
+                     "Needs a ripple-current rating and impedance data for every capacitor on the rail.")
+    nominal = ("within" if total_rms <= limit * smallest else "above")
+    return Check(ident, title, VERIFY,
+                 f"The total ripple current, about {total_rms:.2f} A rms, is {nominal} {limit:.0%} of the smallest capacitor "
+                 f"rating ({smallest:g} A). That is a nominal comparison: the current in one capacitor is not bounded by "
+                 "the total, and how the capacitors share it is not established.",
+                 numbers, basis, "Establish the current in each capacitor from impedance data over frequency, or by measurement.")
+
+
+def frequency_bracket(points: list[list[float]], r_rt: float, tol: float) -> tuple[float, float, float]:
+    """Bracket the switching frequency from datasheet (RT, fsw) points.
+
+    The three published points give RT x fsw between about 2.09e10 and 2.20e10
+    ohm-hertz. The frequency is taken as that product over RT, with the spread
+    of the product and the resistor tolerance as the bracket. This is an
+    interpolation, not the datasheet equation.
+    """
+    products = [r * f for r, f in points]
+    low = min(products) / (r_rt * (1 + tol))
+    high = max(products) / (r_rt * (1 - tol))
+    mid = (sum(products) / len(products)) / r_rt
+    return low, mid, high
+
+
+def review(p: dict) -> list[Check]:
+    intent, ctrl, net, ind, fet, pol = p["intent"], p["controller"], p["netlist"], p["inductor"], p["mosfet"], p["policy"]
+    vin_min, vin_nom, vin_max = val(intent["vin_min_v"]), val(intent["vin_nom_v"]), val(intent["vin_max_v"])
+    vout, iout, fsw_intent = val(intent["vout_v"]), val(intent["iout_max_a"]), val(intent["fsw_hz"])
+    checks: list[Check] = []
+
+    # ---------------------------------------------------------------- output voltage set point
+    top, bottom = net["r_fb_top_ohm"], net["r_fb_bottom_ohm"]
+    ratio = 1 + val(top) / val(bottom)
+    v_typ = ctrl["vref_v"]["typ"] * ratio
+    v_lo = ctrl["vref_v"]["min"] * (1 + val(top) * (1 - top["tol"]) / (val(bottom) * (1 + bottom["tol"])))
+    v_hi = ctrl["vref_v"]["max"] * (1 + val(top) * (1 + top["tol"]) / (val(bottom) * (1 - bottom["tol"])))
+    err = abs(v_typ - vout) / vout
+    checks.append(Check(
+        "V-1", "Output voltage set point", OK if err < 0.01 else FINDING,
+        f"The feedback divider sets {v_typ:.2f} V against an intended {vout:g} V.",
+        [("Set point, typical", f"{v_typ:.3f} V"), ("Range with reference and 1% resistors", f"{v_lo:.2f} to {v_hi:.2f} V")],
+        ["Vout = Vref x (1 + Rtop / Rbottom)", ctrl["vref_v"]["source"], f"{top['part']}, {bottom['part']}"],
+    ))
+
+    # ---------------------------------------------------------------- switching frequency
+    f_lo, f_mid, f_hi = frequency_bracket(ctrl["rt_points"]["points_ohm_hz"], val(net["r_rt_ohm"]), net["r_rt_ohm"]["tol"])
+    # Bound quality (A-76). The frequency above is an estimate, the saturation and heat figures on
+    # record are typical values, and the gate charge is given without its conditions. A check that
+    # rests on any of them cannot return a definitive OK, however the arithmetic comes out, unless
+    # the part records supply guaranteed figures.
+    fsw_guaranteed = bool(ctrl.get("fsw_bounds_hz"))
+    if fsw_guaranteed:
+        f_lo, f_mid, f_hi = (ctrl["fsw_bounds_hz"][k] for k in ("min", "typ", "max"))
+    sat_guaranteed = bool(ind.get("i_sat_min_over_temperature_a"))
+    ESTIMATED = "This rests on the estimated switching frequency, which is not a guaranteed bound."
+
+    def capped(verdict: str, *established: bool) -> str:
+        """OK only when every input the check rests on is an established bound; otherwise VERIFY."""
+        return VERIFY if verdict == OK and not all(established) else verdict
+    inside = f_lo * 0.95 <= fsw_intent <= f_hi * 1.05
+    checks.append(Check(
+        "F-1", "Switching frequency", VERIFY,
+        f"RT = {val(net['r_rt_ohm']) / 1e3:g} k gives about {f_mid / 1e3:.0f} kHz against an intended "
+        f"{fsw_intent / 1e3:.0f} kHz. The figure is an estimate, not a guaranteed bound"
+        + ("." if inside else "; the intended frequency is outside the estimate, which suggests a mismatch but does not prove one."),
+        [("Estimated frequency", f"{f_lo / 1e3:.0f} to {f_hi / 1e3:.0f} kHz")],
+        ["Interpolated from the (RT, frequency) rows of the electrical characteristics, because the datasheet's "
+         "equation is not in the part record. The spread of those rows is not a tolerance", ctrl["rt_points"]["source"]],
+        "Enter the datasheet's RT equation and frequency tolerance in the part record. Every check below that uses "
+        "the switching frequency inherits this estimate.",
+    ))
+    fsw = f_mid  # the calculations below use the frequency the fitted resistor gives
+
+    # ---------------------------------------------------------------- duty cycle limits
+    d_min, d_max = duty(vout, vin_max), duty(vout, vin_min)
+    t_on_min = d_min / f_hi
+    t_off_min = (1 - d_max) / f_hi
+    vin_dropout = vout / (1 - val(ctrl["toff_min_s"]) * f_hi)
+    ok = t_on_min > 2 * val(ctrl["ton_min_s"]) and t_off_min > val(ctrl["toff_min_s"])
+    checks.append(Check(
+        "D-1", "Duty cycle against minimum on-time and off-time", capped(OK if ok else FINDING, fsw_guaranteed),
+        f"At {vin_max:g} V in, the on-time is {t_on_min * 1e9:.0f} ns against a {val(ctrl['ton_min_s']) * 1e9:.0f} ns minimum; "
+        f"at {vin_min:g} V in, the off-time is {t_off_min * 1e9:.0f} ns against {val(ctrl['toff_min_s']) * 1e9:.0f} ns."
+        + ("" if fsw_guaranteed else " " + ESTIMATED),
+        [("Duty cycle", f"{d_min:.3f} to {d_max:.3f}"),
+         ("Input below which fixed-frequency regulation is lost", f"{vin_dropout:.1f} V (ideal, no drops)")],
+        ["D = Vout / Vin; ton = D / fsw; toff = (1 - D) / fsw", ctrl["ton_min_s"]["source"]],
+    ))
+
+    # ---------------------------------------------------------------- inductor ripple
+    l_nom = val(ind["l_h"])
+    l_low = l_nom * (1 - ind["l_h"]["tol"])
+    di_nom = ripple_pp(vout, vin_nom, l_nom, fsw)
+    di_max = ripple_pp(vout, vin_max, l_low, f_lo)
+    r_nom, r_max = di_nom / iout, di_max / iout
+    g = ctrl["ripple_ratio_guidance"]
+    in_band = g["min"] <= r_nom <= g["max"]
+    checks.append(Check(
+        "L-1", "Inductance against ripple current (nominal design guidance)", OK if in_band else VERIFY,
+        f"Nominally, {l_nom * 1e6:g} uH gives {di_nom:.1f} A of ripple at {vin_nom:g} V in, {r_nom:.0%} of the {iout:g} A load. "
+        f"The controller datasheet recommends {g['min']:.0%} to {g['max']:.0%}.",
+        [("Ripple at nominal input", f"{di_nom:.2f} A peak to peak ({r_nom:.0%})"),
+         (f"Ripple at {vin_max:g} V, inductance at -{ind['l_h']['tol']:.0%}, lowest frequency", f"{di_max:.2f} A ({r_max:.0%})")],
+        ["dI = Vout x (1 - D) / (L x fsw)", g["source"], ind["l_h"]["source"]],
+    ))
+
+    # ---------------------------------------------------------------- inductor current at full load
+    i_peak_load = iout + di_max / 2
+    i_rms = math.sqrt(iout ** 2 + di_max ** 2 / 12)
+    sat20, sat30, heat = val(ind["i_sat_20pct_a"]), val(ind["i_sat_30pct_a"]), val(ind["i_heat_a"])
+    p_dcr = i_rms ** 2 * ind["dcr_ohm"]["max"]
+    checks.append(Check(
+        "L-2", "Inductor current at full load",
+        FINDING if i_peak_load > sat30 or i_rms > heat else
+        capped(OK if i_peak_load < 0.8 * sat20 and i_rms < 0.8 * heat else VERIFY, fsw_guaranteed, sat_guaranteed),
+        f"Peak {i_peak_load:.1f} A against {sat20:g} A saturation (20% drop); RMS {i_rms:.1f} A against a {heat:g} A heat rating."
+        + ("" if fsw_guaranteed and sat_guaranteed else
+           " The saturation and heat figures are typical values at 25 C and the ripple uses the estimated frequency, "
+           "so this is a comparison, not a guaranteed margin."),
+        [("Peak current at full load, worst ripple", f"{i_peak_load:.1f} A ({i_peak_load / sat20:.0%} of saturation current)"),
+         ("RMS current", f"{i_rms:.1f} A ({i_rms / heat:.0%} of heat rating)"),
+         ("Copper loss at maximum DCR, 25 C", f"{p_dcr:.2f} W")],
+        ["Ipeak = Iout + dI / 2; Irms = sqrt(Iout^2 + dI^2 / 12)", ind["i_sat_20pct_a"]["source"], ind["i_heat_a"]["source"]],
+    ))
+
+    # ---------------------------------------------------------------- current limit against load and saturation
+    rs = net["r_shunt_ohm"]
+    th = ctrl["vcs_threshold_v"]
+    lim_min = th["min"] / (val(rs) * (1 + rs["tol"]))
+    lim_typ = th["typ"] / val(rs)
+    lim_max = th["max"] / (val(rs) * (1 - rs["tol"]))
+    need = ctrl["current_limit_margin_guidance"]["value"] * i_peak_load
+    overshoot = vin_max / l_low * val(ctrl["t_delay_isns_s"])  # output shorted: the whole input is across the inductor
+    worst_peak = lim_max + overshoot
+    checks.append(Check(
+        "I-1", "Current limit against the load", capped(OK if lim_min >= need else FINDING, fsw_guaranteed),
+        f"The limit trips at {lim_min:.1f} A at its lowest; the datasheet asks for at least {need:.1f} A (25% above the full-load peak)."
+        + ("" if fsw_guaranteed else " " + ESTIMATED),
+        [("Peak current limit, min / typ / max", f"{lim_min:.1f} / {lim_typ:.1f} / {lim_max:.1f} A"),
+         ("Limit, typical, as a multiple of the rated load", f"{(lim_typ - di_nom / 2) / iout:.1f} x")],
+        ["Ilimit = Vcs / Rshunt", th["source"], ctrl["current_limit_margin_guidance"]["source"], rs["part"]],
+    ))
+    # The saturation figures on record are typical values at 25 C and fall as the core heats, and
+    # the delay is a single datasheet figure, not a maximum. A margin does not turn those into
+    # bounds, so "within limits" needs a guaranteed saturation current over temperature and a
+    # maximum delay in the part records, and a lower bound on inductance over the current
+    # excursion; without them the verdict is at best VERIFY.
+    guaranteed = (ind.get("i_sat_min_over_temperature_a") and ctrl.get("t_delay_isns_max_s")
+                  and ind.get("l_min_over_current_h"))
+    if guaranteed:
+        # The inductance that sets the overshoot must be a lower bound over the current excursion,
+        # not the tolerance band at zero current.
+        worst_peak = lim_max + vin_max / val(ind["l_min_over_current_h"]) * val(ctrl["t_delay_isns_max_s"])
+        verdict = OK if worst_peak <= val(ind["i_sat_min_over_temperature_a"]) else FINDING
+    elif worst_peak > sat30:
+        verdict = FINDING
+    else:
+        verdict = VERIFY
+    checks.append(Check(
+        "I-2", "Inductor saturation against the current limit", verdict,
+        f"With the threshold at its maximum the inductor can reach {worst_peak:.1f} A before the controller reacts. "
+        f"Its inductance has dropped 20% at {sat20:g} A and 30% at {sat30:g} A (25 C).",
+        [("Worst-case peak (maximum threshold plus delay overshoot)" if guaranteed
+          else "Peak at the maximum threshold plus delay overshoot (an estimate: the delay and inductance on "
+               "record are not bounds)", f"{worst_peak:.1f} A"),
+         ("Typical peak at the limit", f"{lim_typ + vin_max / l_nom * val(ctrl['t_delay_isns_s']):.1f} A"),
+         ("Overshoot during the comparator delay, output shorted", f"{overshoot:.2f} A")],
+        ["Ipeak,worst = Vcs,max / Rshunt + (Vin,max / L,min) x tdelay",
+         "TI SNVSC00A section 8.2.1.2.4 step 6: choose saturation current above this value across temperature; "
+         "section 8.1.1.1: saturation current falls as the core heats",
+         ind["i_sat_20pct_a"]["source"], ind["i_sat_30pct_a"]["source"]],
+        (f"Either accept it because this inductor type saturates softly, and confirm with a short-circuit test "
+         f"hot, or raise the shunt. Keeping the worst-case peak under {sat20:g} A needs at least "
+         f"{th['max'] / (sat20 - overshoot) * 1e3:.2f} mohm; the lowest limit would then be "
+         f"{th['min'] / (th['max'] / (sat20 - overshoot)):.1f} A against the {need:.1f} A the load needs.")
+        if verdict != OK else "",
+    ))
+    # Heating follows the RMS current. Two cases are judged (A-69, A-75):
+    #  - supported full-load operation: largest ripple, resistor at the top of its tolerance;
+    #  - held at the current limit: the RMS current cannot exceed the peak, and the peak is the
+    #    threshold current PLUS what the inductor current gains during the comparator delay. That
+    #    is bounded only when the part records give a maximum delay and a lower bound on
+    #    inductance over the current excursion (the condition I-2 uses: the inductance at the
+    #    bottom of its tolerance band is a zero-current figure and falls as the core saturates).
+    #    With the figures on record it is an estimate.
+    p_rating = rs["power_rating_w"]
+    p_limit_ratio = val(pol["resistor_power_ratio_max"])
+    p_shunt_load = i_rms ** 2 * val(rs) * (1 + rs["tol"])
+    delay_max = ctrl.get("t_delay_isns_max_s")
+    l_bound = ind.get("l_min_over_current_h")
+    not_on_record = ([] if delay_max else ["a maximum comparator delay"]) + (
+        [] if l_bound else ["a lower bound on inductance over the current excursion"])
+    bounded = not not_on_record
+    over = (vin_max / (val(l_bound) if l_bound else l_low)
+            * (val(delay_max) if delay_max else val(ctrl["t_delay_isns_s"])))
+    r_min, r_max = val(rs) * (1 - rs["tol"]), val(rs) * (1 + rs["tol"])
+    p_shunt_limit = th["max"] ** 2 / r_min + 2 * th["max"] * over + over ** 2 * r_max
+    if p_shunt_load > p_rating:
+        verdict = FINDING
+    elif p_shunt_load > p_limit_ratio * p_rating or p_shunt_limit > p_limit_ratio * p_rating or not bounded:
+        verdict = VERIFY
+    else:
+        verdict = capped(OK, fsw_guaranteed)
+    checks.append(Check(
+        "I-3", "Shunt resistor power", verdict,
+        f"{p_shunt_load:.2f} W at full load and "
+        + (f"at most {p_shunt_limit:.2f} W" if bounded
+           else f"about {p_shunt_limit:.2f} W (an estimate; not on record: {', '.join(not_on_record)})")
+        + f" held at the current limit, in a {p_rating:g} W part with a limit of {p_limit_ratio:.0%}."
+        + (f" Full load is above the limit set by the current limit ({lim_min:.1f} A at its lowest), so that operating point "
+           "is not reachable (see I-1)." if i_peak_load > lim_min else ""),
+        [("Dissipation at full load", f"{p_shunt_load:.2f} W ({p_shunt_load / p_rating:.0%} of rating)"),
+         ("Dissipation held at the current limit" + (", upper bound" if bounded else ", estimate"),
+          f"{p_shunt_limit:.2f} W ({p_shunt_limit / p_rating:.0%} of rating)")],
+        ["Full load: P = Irms^2 x R with Irms^2 = Iout^2 + dI^2 / 12 at the largest ripple and R at +tolerance",
+         "Current limit: P <= Ipeak^2 x R with Ipeak = Vcs,max / R + (Vin,max / L,min) x tdelay, taken at the worse end "
+         "of the resistor tolerance for each term; the RMS current cannot exceed the peak",
+         "The power limit is a placeholder policy value, to be replaced with one that states its temperature and "
+         "mounting basis", rs["part"]],
+        ("Needs " + (", ".join(not_on_record) + " in the part records, and " if not_on_record else "")
+         + "a resistor derating policy.") if verdict == VERIFY else "",
+    ))
+
+    # ---------------------------------------------------------------- pins against absolute maximum
+    low_max = val(ctrl["low_voltage_pin_abs_max_v"])
+    pg = net["pg_pullup"]
+    checks.append(Check(
+        "P-1", "Power-good pin voltage", FINDING if pg["rail_v"] > low_max else OK,
+        f"The power-good pin is pulled up to {pg['rail_v']:g} V by {pg['part']}. Its absolute maximum is {low_max:g} V.",
+        [("Voltage on the pin when power is good", f"{pg['rail_v']:g} V"), ("Absolute maximum", f"{low_max:g} V")],
+        [pg["source"], ctrl["low_voltage_pin_abs_max_v"]["source"],
+         "The pin is an open-collector output that is high impedance when the output is in regulation, so it sits at the pull-up rail"],
+        f"Pull the pin up to a rail of {low_max:g} V or less, or add a divider or clamp, keeping whatever it drives "
+        "above its threshold." if pg["rail_v"] > low_max else "",
+    ))
+    vccx = val(net["vccx_rail_v"])
+    if vccx == 0:
+        checks.append(Check("P-2", "VCCX bias input", OK, "VCCX is not used.", [], [net["vccx_rail_v"]["source"]]))
+    else:
+        checks.append(Check(
+            "P-2", "VCCX bias input", FINDING if vccx > low_max else VERIFY,
+            f"VCCX is fed from a {vccx:g} V rail; its absolute maximum is {low_max:g} V.",
+            [("VCCX in normal operation", f"{vccx:g} V"), ("Absolute maximum", f"{low_max:g} V")],
+            [net["vccx_rail_v"]["source"], ctrl["vccx_guidance"]["source"]],
+            "Confirm the bias rail cannot stay up while the input collapses, and that a fault on the bias rail cannot "
+            f"lift VCCX above {low_max:g} V.",
+        ))
+    # Each pin against its own limit: above the absolute maximum is a finding, within a tenth of it
+    # is to be verified (A-61).
+    pin_limits = [("VIN", vin_max, val(ctrl["vin_abs_max_v"]), ctrl["vin_abs_max_v"]["source"]),
+                  ("VOUT and ISNS+", v_hi, val(ctrl["vout_pin_abs_max_v"]), ctrl["vout_pin_abs_max_v"]["source"])]
+    over = [name for name, seen, limit, _src in pin_limits if seen > limit]
+    close = [name for name, seen, limit, _src in pin_limits if 0.9 * limit < seen <= limit]
+    checks.append(Check(
+        "P-3", "Input and output pin voltage", FINDING if over else VERIFY if close else OK,
+        "; ".join(f"{name} sees up to {seen:g} V against a {limit:g} V absolute maximum" for name, seen, limit, _src in pin_limits)
+        + (f". Above the absolute maximum: {', '.join(over)}." if over else
+           f". Within a tenth of the absolute maximum: {', '.join(close)}." if close else "."),
+        [(f"{name} margin to absolute maximum", f"{limit - seen:g} V") for name, seen, limit, _src in pin_limits],
+        [src for _n, _s, _l, src in pin_limits],
+        "Reduce the voltage on the pin or protect it; an absolute maximum is not an operating limit." if over else "",
+    ))
+
+    # ---------------------------------------------------------------- mode strap
+    straps = net["mode_straps"]
+    meaning = ctrl["mode_strap_meaning"]
+    both, neither, lines = [], [], []
+    for build, fitted in straps["fitted_by_build"].items():
+        up, down = straps["to_vdda"] in fitted, straps["to_gnd"] in fitted
+        if up and down:
+            both.append(build)
+        elif not up and not down:
+            neither.append(build)
+        lines.append((build, "both fitted: VDDA shorted to ground" if up and down else
+                      "neither fitted: pin floating" if not (up or down) else
+                      meaning["vdda"] if up else meaning["gnd"]))
+    checks.append(Check(
+        "M-1", "Mode strap", FINDING if both else VERIFY if neither else OK,
+        (f"{straps['to_vdda']} ties the mode pin to VDDA and {straps['to_gnd']} ties it to ground. "
+         + (f"Both are fitted in {', '.join(both)}, which shorts VDDA to ground." if both else
+            f"Neither is fitted in {', '.join(neither)}, which leaves the pin floating." if neither else
+            "Exactly one is fitted in every build.")),
+        lines, [straps["source"], meaning["source"]],
+        "Fit exactly one of the two in every build, and declare the pair as an option group so the variant check covers it."
+        if both or neither else "",
+    ))
+
+    # ---------------------------------------------------------------- MOSFETs
+    vds = val(fet["vds_max_v"])
+    ratio_vds = vin_max / vds
+    checks.append(Check(
+        "Q-1", "MOSFET voltage", OK if ratio_vds <= val(pol["mosfet_vds_ratio_max"]) else FINDING,
+        f"{vin_max:g} V on {vds:g} V parts is {ratio_vds:.0%} of rating, before switch-node ringing.",
+        [("Drain-source stress, steady state", f"{ratio_vds:.0%} of rating"), ("Room for ringing", f"{vds - vin_max:g} V")],
+        [fet["vds_max_v"]["source"], "Limit used: placeholder policy value, to be replaced"],
+    ))
+    i_gate = 2 * fet["qg_c"]["max"] * f_hi
+    checks.append(Check(
+        "Q-2", "Gate-drive current",
+        capped(OK if i_gate <= 0.8 * val(ctrl["ivcc_max_a"]) else VERIFY, fsw_guaranteed, bool(fet["qg_c"].get("at_vgs_v"))),
+        f"Two MOSFETs at {f_hi / 1e3:.0f} kHz draw about {i_gate * 1e3:.0f} mA of gate current; the VCC regulator is specified to "
+        f"{val(ctrl['ivcc_max_a']) * 1e3:.0f} mA."
+        + ("" if fsw_guaranteed and fet["qg_c"].get("at_vgs_v") else
+           " The frequency is an estimate and the gate charge is on record without the gate voltage it applies to.")
+        + (" With VCCX powered, this current comes from the bias rail instead." if vccx else ""),
+        [("Gate current, from the figures on record", f"{i_gate * 1e3:.0f} mA")],
+        ["Igate = 2 x Qg x fsw", fet["qg_c"]["source"], ctrl["ivcc_max_a"]["source"]],
+    ))
+    rds = fet["rds_on_4v5_ohm"]["max"]
+    p_low = i_rms ** 2 * (1 - d_min) * rds
+    p_high = i_rms ** 2 * d_max * rds
+    checks.append(Check(
+        "Q-3", "MOSFET loss and temperature", CANNOT,
+        f"Conduction loss is about {p_low:.2f} W in the low-side device at {vin_max:g} V in and {p_high:.2f} W in the high-side "
+        f"device at {vin_min:g} V in (25 C on-resistance). Switching loss and junction temperature were not estimated.",
+        [("Low side, conduction only", f"{p_low:.2f} W"), ("High side, conduction only", f"{p_high:.2f} W")],
+        ["P = Irms^2 x duty x RDS(on); gate drive is 5 V, so the 4.5 V on-resistance is used", fet["rds_on_4v5_ohm"]["source"]],
+        "Needs the switching-loss parameters, the thermal resistance as mounted and the ambient temperature.",
+    ))
+
+    # ---------------------------------------------------------------- output capacitors
+    out_parts = p["output_capacitors"]["parts"]
+    i_out_rms = di_max / math.sqrt(12)
+    rated_out = [c for c in out_parts if c["kind"] != "mlcc"]
+    extra = []
+    c_bulk = sum(c["c_f"] * len(c["refdes"]) for c in rated_out)
+    if c_bulk:
+        load_dump = math.sqrt(vout ** 2 + l_nom * i_peak_load ** 2 / c_bulk) - vout
+        extra.append(("Overshoot on a full-load dump, bulk capacitance only", f"{load_dump * 1e3:.0f} mV"))
+    # Ceramic parts are left to C-3; this check is about the capacitors that carry a ripple rating.
+    checks.append(ripple_check("C-1", "Output capacitor ripple current", rated_out, i_out_rms, fsw,
+                               val(pol["ripple_current_ratio_max"]), extra,
+                               ["Irms,total = dI / sqrt(12)", "Ceramic output capacitors are not judged here (see C-3)"]))
+    stressed_out = [c for c in out_parts if v_hi / c["v_rated"] > voltage_limit(pol, c["kind"])]
+    checks.append(Check(
+        "C-2", "Output capacitor voltage derating", FINDING if stressed_out else OK,
+        ("; ".join(f"{', '.join(c['refdes'])} is a {c['v_rated']:g} V {c['kind']} part at {v_hi / c['v_rated']:.0%} of rating "
+                   f"(limit {voltage_limit(pol, c['kind']):.0%})" for c in stressed_out) + f" at the highest set point, {v_hi:.2f} V."
+         if stressed_out else
+         f"Every output capacitor is within the limit for its technology at the highest set point, {v_hi:.2f} V."),
+        [(f"{', '.join(c['refdes'][:3])}{' ...' if len(c['refdes']) > 3 else ''} ({c['kind']}, {c['v_rated']:g} V)",
+          f"{v_hi / c['v_rated']:.0%} of rating, limit {voltage_limit(pol, c['kind']):.0%}") for c in out_parts],
+        ["Stress = highest set point (reference and divider tolerances) / rated voltage; transients are not included",
+         "Limits used: placeholder policy values per capacitor technology, to be replaced"],
+    ))
+    ceramics = [c for c in out_parts if c["kind"] == "mlcc" and not c.get("dc_bias")]
+    if ceramics:
+        checks.append(Check(
+            "C-3", "Effective ceramic capacitance on the output", CANNOT,
+            "No DC-bias data is on record for the ceramic output capacitors ("
+            + "; ".join(f"{len(c['refdes'])} x {c['part']}" for c in ceramics)
+            + "), so the high-frequency ripple and the loop crossover cannot be computed.",
+            [("Nominal ceramic capacitance", f"{sum(c['c_f'] * len(c['refdes']) for c in ceramics) * 1e6:.0f} uF")],
+            [ceramics[0]["source"]],
+            "Needs the DC-bias curves from the manufacturer and the board's maximum ambient temperature.",
+        ))
+
+    # ---------------------------------------------------------------- input capacitors
+    in_caps = p["input_capacitors"]
+    in_parts = in_caps["parts"]
+    d_worst = min(max(0.5, d_min), d_max)  # D(1 - D) peaks at 0.5 when that is inside the range
+    vin_worst = vout / d_worst
+    i_in_rms = iout * math.sqrt(d_worst * (1 - d_worst))
+    i_in_rms_max_vin = iout * math.sqrt(d_min * (1 - d_min))
+    local = [r for c in in_parts if c.get("on_buck_sheet") for r in c["refdes"]]
+    checks.append(ripple_check(
+        "C-4", "Input capacitor ripple current", in_parts, i_in_rms, fsw, val(pol["ripple_current_ratio_max"]),
+        [("Operating point of the largest input ripple", f"{vin_worst:g} V in, D = {d_worst:.2f}"),
+         ("Capacitors drawn at this stage", ", ".join(local) or "none")],
+        ["Irms = Iout x sqrt(D x (1 - D)), inductor ripple neglected",
+         f"The rail {in_caps['rail']} is shared with {in_caps['shared_with']}; ripple from other converters is not included",
+         "Layout is not judged: the netlist cannot say how close the capacitors are to the high-side switch"]))
+    stressed = [c for c in in_parts if vin_max / c["v_rated"] > voltage_limit(pol, c["kind"])]
+    checks.append(Check(
+        "C-5", "Input capacitor voltage derating", FINDING if stressed else OK,
+        ("; ".join(f"{', '.join(c['refdes'])} is a {c['v_rated']:g} V {c['kind']} part at {vin_max / c['v_rated']:.0%} of rating"
+                   for c in stressed) + f" when the rail is at {vin_max:g} V." if stressed else
+         f"Every capacitor on the input rail is at or below the limit at {vin_max:g} V."),
+        [(f"{', '.join(c['refdes'][:3])}{' ...' if len(c['refdes']) > 3 else ''} ({c['kind']}, {c['v_rated']:g} V)",
+          f"{vin_max / c['v_rated']:.0%} of rating") for c in in_parts],
+        ["Stress = Vin,max / rated voltage", "Limit used: placeholder policy value, to be replaced by the approved derating policy",
+         intent["vin_max_v"]["source"]],
+        "Confirm the highest voltage the rail really reaches, and check it against your derating policy for that "
+        "capacitor technology." if stressed else "",
+    ))
+
+    # ---------------------------------------------------------------- pins and networks that need no arithmetic
+    nc = net["nc_pins_unconnected"]
+    if nc["pins"]:
+        checks.append(Check(
+            "N-1", "Unused controller pins", VERIFY,
+            f"Pins {', '.join(nc['pins'])} of the controller are on no net. {ctrl['nc_pin_guidance']['value']}",
+            [], [nc["source"], ctrl["nc_pin_guidance"]["source"]], "Tie them as the datasheet says, or record why not.",
+        ))
+    en = net["en_network"]
+    th_en = ctrl["en_threshold_v"]
+    if en.get("r_bottom_ohm"):
+        turn_on = th_en["typ"] * (1 + en["r_top_ohm"] / en["r_bottom_ohm"])
+        tol = en.get("tol")
+        # The latest turn-on: highest threshold, top resistor high, bottom resistor low.
+        worst_on = th_en["max"] * (1 + en["r_top_ohm"] * (1 + tol) / (en["r_bottom_ohm"] * (1 - tol))) if tol is not None else None
+        if turn_on > vin_min or (worst_on is not None and worst_on > vin_min):
+            verdict = FINDING if turn_on > vin_min else VERIFY
+        else:
+            verdict = OK if worst_on is not None else VERIFY
+        checks.append(Check(
+            "N-2", "Enable and input under-voltage lockout", verdict,
+            f"The EN divider turns the stage on at {turn_on:.1f} V typical"
+            + (f" and {worst_on:.1f} V at the latest" if worst_on is not None else "; the resistor tolerance is not stated, so the latest turn-on is not known")
+            + f". The lowest operating input is {vin_min:g} V.",
+            [("Turn-on input voltage, typical", f"{turn_on:.1f} V")]
+            + ([("Turn-on input voltage, latest", f"{worst_on:.1f} V")] if worst_on is not None else []),
+            ["Vin,on = Ven x (1 + Rtop / Rbottom); latest with the maximum threshold and resistor tolerance", en["source"], th_en["source"]],
+        ))
+    else:
+        tau = (en.get("r_top_ohm") or 0) * (en.get("c_f") or 0)
+        checks.append(Check(
+            "N-2", "Enable and input under-voltage lockout", VERIFY,
+            f"EN has a pull-up to the input and no resistor to ground, so the stage starts once EN passes {th_en['typ']:g} V and has "
+            f"no under-voltage lockout of its own. Below about {vin_dropout:.1f} V in it runs in dropout.",
+            [("Enable delay time constant", f"{tau * 1e3:.0f} ms")] if tau else [],
+            [en["source"], th_en["source"]],
+            "Confirm that something upstream keeps this stage off at low input.",
+        ))
+    checks.append(Check(
+        "N-3", "Loop compensation", CANNOT,
+        "The compensation network" + (f" ({net['compensation']['description']})" if net.get("compensation") else "")
+        + " was not evaluated: the loop equations are not in the controller's part record, and the effective output capacitance is unknown.",
+        [], [ctrl["compensation_guidance"]["source"]], "Needs the loop equations entered in the part record and the DC-bias data.",
+    ))
+    return sorted(checks, key=lambda c: (ORDER[c.verdict], c.ident))
+
+
+def to_markdown(p: dict, checks: list[Check]) -> str:
+    counts = {v: sum(1 for c in checks if c.verdict == v) for v in (FINDING, VERIFY, CANNOT, OK)}
+    out = [f"# Design-calculation review (trial): {p['circuit']}", "",
+           "This is a trial of the third layer of the review. The netlist and BOM checks ask whether the files "
+           "agree; this works out whether the parts are the right size for the job. All arithmetic is done by "
+           "`hwreview/calc/buck.py` from a stage description and the parts library, where every input names its source.", "",
+           f"**{counts[FINDING]} findings, {counts[VERIFY]} to verify, {counts[CANNOT]} could not be judged, {counts[OK]} within limits.**", "",
+           "## Design intent used", "", "| Quantity | Value | Where it came from |", "| --- | --- | --- |"]
+    for key, label in (("vin_min_v", "Input voltage, minimum"), ("vin_nom_v", "Input voltage, nominal"), ("vin_max_v", "Input voltage, maximum"),
+                       ("vout_v", "Output voltage"), ("iout_max_a", "Load current, maximum"), ("fsw_hz", "Switching frequency")):
+        e = p["intent"][key]
+        shown = f"{e['value'] / 1e3:g} kHz" if key == "fsw_hz" else f"{e['value']:g} {'A' if key.startswith('iout') else 'V'}"
+        out.append(f"| {label} | {shown} | {e['basis']}: {e['source']} |")
+    out += ["", "The derating limits are placeholders (80% of rated voltage and of rated ripple current). Replace them with your policy.", ""]
+    records = p.get("_records", {})
+    if records:
+        out += ["## Part records used", "", "| Record | Verified by |", "| --- | --- |"]
+        out += [f"| {name} | {who or 'NOT VERIFIED: extracted by a model from the datasheet'} |" for name, who in sorted(records.items())]
+        out += [""]
+    for verdict, heading in ((FINDING, "Findings"), (VERIFY, "To verify"), (CANNOT, "Could not be judged")):
+        group = [c for c in checks if c.verdict == verdict]
+        if not group:
+            continue
+        out += [f"## {heading} ({len(group)})", ""]
+        for c in group:
+            out += [f"### {c.ident}: {c.title}", "", c.summary, ""]
+            if c.numbers:
+                out += ["| Quantity | Value |", "| --- | --- |"] + [f"| {q} | {v} |" for q, v in c.numbers] + [""]
+            if c.action:
+                out += [f"**What to do:** {c.action}", ""]
+            out += ["Basis: " + "; ".join(c.basis) + ".", ""]
+    good = [c for c in checks if c.verdict == OK]
+    unverified = sorted(name for name, who in p.get("_records", {}).items() if not who)
+    out += [f"## Within limits ({len(good)})", "",
+            "An OK here is a static or nominal comparison on the stated inputs. It is not a guarantee over tolerance, "
+            "temperature or transients; checks that rest on an estimate or a typical figure are under "
+            "\"To verify\" instead.", ""]
+    if unverified or p.get("_overrides"):
+        out += ["**Conditional.** These results are arithmetic on inputs that have not all been verified: "
+                + (f"unverified part records ({', '.join(unverified)})" if unverified else "")
+                + ("; " if unverified and p.get("_overrides") else "")
+                + (f"values the stage states over a part record ({', '.join(p['_overrides'])})" if p.get("_overrides") else "")
+                + ". They hold only if those inputs are right.", ""]
+    out += ["| Check | Result |", "| --- | --- |"]
+    out += [f"| {c.ident}: {c.title} | {c.summary} |" for c in good]
+    out += ["", "## Not covered by this trial", "",
+            "- Loop stability and transient response.", "- MOSFET switching loss and junction temperature.",
+            "- Slope compensation against the inductance (the datasheet's equation 9 could not be read).",
+            "- Layout: placement of the input capacitors, Kelvin sensing of the shunt, switch-node ringing.",
+            "- EMI filtering and conducted emissions.", "- Component temperature and lifetime.", ""]
+    return "\n".join(out)
+
+
+def run(stage_path: str | Path, parts_dir: str | Path, out_path: str | Path, out=None) -> list[Check]:
+    """Review one stage and write the Markdown report and its JSON twin next to it."""
+    p = load_stage(stage_path, parts_dir)
+    checks = review(p)
+    out_path = Path(out_path)
+    out_path.write_text(to_markdown(p, checks), encoding="utf-8", newline="\n")
+    out_path.with_suffix(".json").write_text(json.dumps([c.__dict__ for c in checks], indent=2), encoding="utf-8",
+                                             newline="\n")
+    for c in checks:
+        print(f"{c.verdict:13} {c.ident:4} {c.title}", file=out)
+    return checks

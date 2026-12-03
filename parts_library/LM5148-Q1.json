@@ -1,0 +1,128 @@
+{
+  "schema": "hwreview.part/1",
+  "mpn": "LM5148-Q1",
+  "manufacturer": "Texas Instruments",
+  "kind": "buck_controller",
+  "datasheet": {
+    "title": "LM5148-Q1 80-V automotive synchronous buck DC/DC controller",
+    "revision": "SNVSC00A, January 2025",
+    "url": "https://www.ti.com/lit/ds/symlink/lm5148-q1.pdf"
+  },
+  "extracted_by": "model (Claude), from the document named in each value's source",
+  "extracted_on": "2026-11-30",
+  "verified_by": null,
+  "note": "Equations 4, 9 and the loop equations are drawn as images in the datasheet and were not read. The switching frequency is bracketed from the three RT rows of the electrical characteristics.",
+  "values": {
+    "vref_v": {
+      "min": 0.795,
+      "typ": 0.8,
+      "max": 0.808,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 6.6, regulated FB voltage"
+    },
+    "vcs_threshold_v": {
+      "min": 0.049,
+      "typ": 0.06,
+      "max": 0.073,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 6.6, current limit threshold, ISNS+ to VOUT"
+    },
+    "t_delay_isns_s": {
+      "value": 6.5e-08,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 6.6, ISNS+ delay to output"
+    },
+    "ton_min_s": {
+      "value": 5e-08,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 6.6, minimum on-time"
+    },
+    "toff_min_s": {
+      "value": 9e-08,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 6.6, minimum off-time"
+    },
+    "vcc_v": {
+      "min": 4.7,
+      "typ": 5.0,
+      "max": 5.3,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 6.6, VCC regulation voltage, 0 to 100 mA"
+    },
+    "ivcc_max_a": {
+      "value": 0.1,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 6.6: VCC regulation specified to 100 mA; current limit 115 mA minimum"
+    },
+    "low_voltage_pin_abs_max_v": {
+      "value": 6.5,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 6.1: VCC, VCCX, VDDA, PG, FB, PFM/SYNC, RT, EXTCOMP to AGND"
+    },
+    "vin_abs_max_v": {
+      "value": 85.0,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 6.1, VIN to PGND"
+    },
+    "vout_pin_abs_max_v": {
+      "value": 60.0,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 6.1, VOUT and ISNS+ to AGND"
+    },
+    "rt_points": {
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 6.6 switching-frequency rows. Equation 4 is drawn as an image and could not be read, so the frequency is bracketed from these three points.",
+      "points_ohm_hz": [
+        [
+          9520.0,
+          2200000.0
+        ],
+        [
+          97600.0,
+          220000.0
+        ],
+        [
+          220000.0,
+          100000.0
+        ]
+      ]
+    },
+    "ripple_ratio_guidance": {
+      "min": 0.3,
+      "max": 0.5,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 8.1.1.1: ripple between 30% and 50% of maximum DC output current at nominal input"
+    },
+    "current_limit_margin_guidance": {
+      "value": 1.25,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 8.2.1.2.4: peak current capability at least 25% above peak inductor current at full load"
+    },
+    "en_threshold_v": {
+      "min": 0.95,
+      "typ": 1.0,
+      "max": 1.05,
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 6.6, enable voltage rising threshold"
+    },
+    "mode_strap_meaning": {
+      "vdda": "diode emulation",
+      "gnd": "forced PWM",
+      "basis": "datasheet",
+      "source": "TI SNVSC00A table 5-1, pin 18 PFM/SYNC"
+    },
+    "nc_pin_guidance": {
+      "value": "The datasheet says to connect NC pins to ground at the exposed pad to improve heat spreading.",
+      "basis": "datasheet",
+      "source": "TI SNVSC00A table 5-1, pins 1, 2, 22, 23, 24"
+    },
+    "vccx_guidance": {
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 7.3.2: VIN must be greater than the external bias voltage during all conditions to avoid damage; never connect VCCX above 6.5 V"
+    },
+    "compensation_guidance": {
+      "basis": "datasheet",
+      "source": "TI SNVSC00A section 8.2.1.2.6; equations drawn as images, not read"
+    }
+  }
+}

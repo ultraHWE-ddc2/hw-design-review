@@ -1,0 +1,62 @@
+{
+  "_comment": "Starting point for review_config.json. Copy it next to the design files and edit. Every entry is an engineering declaration recorded in each run manifest and checked against the design. option_groups is deliberately absent: until you declare it (a list, or [] for none) R-VAR-003 reports indeterminate. supply_nets: list each supply and ground rail with how it is powered, e.g. {\"net\": \"+3V3\", \"sources\": [\"U1\"], \"reason\": \"LDO output\"} or {\"net\": \"VIN\", \"external\": true, \"reason\": \"input supply\"}; a source's input rails are read from its power pins unless you give \"supplied_from\". declared_sources: off-board inputs and any bidirectional or tri-state pin you confirm drives its net, each with a reason, e.g. {\"kind\": \"pin\", \"refdes\": \"J1\", \"pin\": \"3\", \"reason\": \"UART RX from host\"}. net_name_allowlist: {\"nets\": [\"A\", \"B\"], \"reason\": \"...\", \"approved_by\": \"<engineer>\"}.",
+  "supply_nets": [],
+  "declared_sources": [],
+  "resistor_prefixes": [
+    "R",
+    "RN",
+    "RA",
+    "RP"
+  ],
+  "connector_prefixes": [
+    "J",
+    "P",
+    "CN",
+    "X"
+  ],
+  "non_bom_prefixes": [
+    "FID",
+    "LOGO",
+    "MH",
+    "H"
+  ],
+  "ignore_unconnected_prefixes": [
+    "MH",
+    "H",
+    "FID"
+  ],
+  "no_value_prefixes": [],
+  "passive_value_prefixes": [
+    "R",
+    "RN",
+    "RA",
+    "RP",
+    "C",
+    "L"
+  ],
+  "net_name_allowlist": [],
+  "dnp_in_value": false,
+  "schematic_dnp_variant": null,
+  "schematic_dnp_authority": "schematic",
+  "schematic_dnp_authority_approved_by": null,
+  "fitting_from_boms": null,
+  "rail_voltages": null,
+  "derating_policy": null,
+  "capacitor_prefixes": [
+    "C"
+  ],
+  "value_units": {
+    "R": "ohm",
+    "RN": "ohm",
+    "RA": "ohm",
+    "RP": "ohm",
+    "C": "F",
+    "L": "H"
+  },
+  "non_driving_prefixes": [
+    "C",
+    "TP"
+  ],
+  "report_ignore_net_regex": "^(unconnected|n/?c)([-_(]|$)",
+  "bom_columns": {}
+}
