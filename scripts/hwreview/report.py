@@ -157,7 +157,7 @@ def _declarations(decl: Mapping[str, Any], add) -> None:
         add("**Fitting read from the BOMs:** not declared. A BOM states fitting only through a DNP or Fitted column.")
     add("")
     add(f"**Part classes:** resistors {', '.join(decl.get('resistor_prefixes', []))}; connectors "
-        f"{', '.join(decl.get('connector_prefixes', []))}; numeric values {', '.join(decl.get('passive_value_prefixes', []))}; "
+        f"{', '.join(decl.get('connector_prefixes', []))}; numeric values {', '.join(decl.get('passive_value_prefixes', [])) or 'none (value fields hold part names)'}; "
         f"no value expected {', '.join(decl.get('no_value_prefixes', [])) or 'none'}; not on the BOM "
         f"{', '.join(decl.get('non_bom_prefixes', []))}; unconnected pins ignored on "
         f"{', '.join(decl.get('ignore_unconnected_prefixes', []))}; never a signal source "

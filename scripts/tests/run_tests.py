@@ -300,11 +300,11 @@ class CleanPilot(Base):
         expected = [
             ("R-VAL-001", "1.2.0"), ("R-CONN-001", "1.0.0"), ("R-CONN-002", "1.9.0"), ("R-CONN-003", "1.1.0"),
             ("R-NAME-001", "1.2.0"), ("R-PORT-001", "1.1.0"), ("R-BOM-001", "1.2.0"), ("R-BOM-002", "1.0.0"),
-            ("R-BOM-003", "1.11.0"), ("R-BOM-004", "1.2.0"), ("R-BOM-005", "1.2.0"), ("R-BOM-006", "1.0.0"),
+            ("R-BOM-003", "1.12.0"), ("R-BOM-004", "1.2.0"), ("R-BOM-005", "1.2.0"), ("R-BOM-006", "1.0.0"),
             ("R-VAR-001", "1.4.0"), ("R-VAR-002", "1.10.0"), ("R-VAR-003", "1.4.0"),
         ]
         self.assertEqual([(r.rule_id, r.version) for r in RULES_1A], expected)
-        self.assertEqual(RULESET_ID, "1A-2026-11-30-r8")
+        self.assertEqual(RULESET_ID, "1A-2026-11-30-r9")
 
 
 # --------------------------------------------------------------------------- seeded errors (positive cases)
@@ -1861,7 +1861,7 @@ class CommandLine(Base):
         markdown = (first / "report.md").read_text(encoding="utf-8")
         self.assertIn("Design capabilities", markdown)
         self.assertIn("## Exempted by configuration (0)", markdown)
-        self.assertEqual(r1["manifest"]["tool_version"], "0.11.0")
+        self.assertEqual(r1["manifest"]["tool_version"], "0.12.0")
         self.assertEqual(r1["manifest"]["code_sha256"], code_sha256())
         self.assertRegex(r1["manifest"]["code_sha256"], r"^[0-9a-f]{64}$")
         self.assertIn("## Declarations this result rests on", markdown)
@@ -3789,7 +3789,7 @@ class Round12(Base):
         def sat_only(s):
             self._fsw(s)
             s["inductor"]["i_sat_min_over_temperature_a"] = {"value": 30.0, "basis": "datasheet", "source": "test"}
-            s["inductor"]["l_min_over_current_h"] = {"value": 4.0e-6, "basis": "datasheet", "source": "test"}
+            s["inductor"]["l_min_over_current_h"] = {"value": 3.6e-6, "basis": "datasheet", "source": "test"}
         sat = self._buck(sat_only)["L-2"]
         self.assertEqual(sat.verdict, buck.VERIFY)  # a saturation bound does not establish a thermal bound
         self.assertIn("a rated RMS current with its ambient and rise conditions is not on record", sat.summary)
@@ -3825,7 +3825,7 @@ class Round12(Base):
 
         def sane_bound(s):
             self._fsw(s)
-            s["inductor"]["l_min_over_current_h"] = {"value": 4.0e-6, "basis": "datasheet", "source": "test"}
+            s["inductor"]["l_min_over_current_h"] = {"value": 3.6e-6, "basis": "datasheet", "source": "test"}
         self.assertEqual(self._buck(sane_bound)["I-1"].verdict, buck.OK)  # positive control
         # The same ripple figure feeds L-2 and I-3: the peak rises to 30.8 A (still under the typical 35 A
         # saturation figure, so VERIFY, not a finding, without a guaranteed bound to compare with).
@@ -3872,6 +3872,175 @@ class Round12(Base):
         checks = self._buck(lambda s: None)
         self.assertEqual(sorted(i for i, c in checks.items() if c.verdict == buck.OK),
                          ["C-2", "M-1", "N-2", "P-1", "P-2", "P-3", "Q-1", "V-1"])
+
+    # ------------------------------------------------------------------ our own probes after the round 12 fixes
+    # The same three patterns Astra raised (A-77, A-78, A-79 to A-81), found on nearby inputs.
+
+    def test_own_probe_text_that_may_change_a_value_is_never_passed_over(self):
+        subject = "variant:BASE:refdes:R1"
+        for a, b in (("1", "1,5k"), ("2.2", "2.2 4.7"), ("10", "10 E3"), ("10", "10 e3"), ("10", "10 0.5"), ("10", "10 .5"),
+                     ("10", "10 5k"), ("10", "10 5R"), ("10", "10R//10R"), ("10", "10R x2"), ("10", "10 (5)")):
+            r = self._cmp(a, b)
+            self.assertIsNone(r.match, (a, b))  # each was a pass with the text only noted
+            self.assertIn("which may change the nominal value", r.reason, (a, b))
+        self.assertIsNone(self._cmp("1E3", "1 E3").match)  # was a definite mismatch on a partial parse
+        self.assertIn(subject, indeterminate_subjects(self._r1("1", "1,5k", "a")))
+        # Words, package codes and recognised attributes are still description.
+        for a, b in (("10k AEC-Q200", "10k"), ("10k 0402", "10k"), ("10k 01005", "10k"), ("10k 1% 0.1W", "10k"),
+                     ("10k thick film", "10k"), ("10k RC0402FR-0710KL", "10k")):
+            self.assertIs(self._cmp(a, b).match, True, (a, b))
+        self.assertIs(self._cmp("10k AEC-Q200", "22k").match, False)  # a real difference is still a failure
+        self.assertNotIn(subject, indeterminate_subjects(self._r1("10k 0402", "10k", "b")))
+
+    def test_own_probe_unread_identical_text_points_to_the_declaration(self):
+        # A board whose value field holds part numbers: every resistor is undecided under point 1,
+        # and the rule names the declaration that settles it.
+        subject = "variant:BASE:refdes:R1"
+        d = pilot_design()
+        component(d, "R1")["value"] = "CRCW060310K0FKEA"
+        rows = [r for r in pilot_bom_rows() if not r[0].startswith("R1")]
+        rows += [["R1", "1", "CRCW060310K0FKEA", "R_0402", "Yageo", "RC", ""], ["R4", "1", "10k", "R_0402", "Yageo", "RC0402-10K", ""]]
+        numeric = run_one("R-BOM-003", build_inputs(self.ws, d, bom_rows=rows, tag="n"))
+        self.assertIn(subject, indeterminate_subjects(numeric))
+        self.assertIn("1 subject(s) carry the same text on both sides that is not read as a value", numeric.reason)
+        self.assertIn("passive_value_prefixes", numeric.reason)
+        declared = dict(PILOT_CONFIG, passive_value_prefixes=["C", "L"])  # the engineer: resistors carry part numbers here
+        named = run_one("R-BOM-003", build_inputs(self.ws, d, bom_rows=rows, config=declared, tag="d"))
+        self.assertIn(subject, named.evaluated)
+        self.assertNotIn(subject, failed_subjects(named) | indeterminate_subjects(named))
+        self.assertNotEqual(named.config_digest, numeric.config_digest)  # the declaration is part of what the pass rests on
+        rows[-2][2] = "CRCW060322K0FKEA"  # as part names, a different text is a failure
+        self.assertIn(subject, failed_subjects(run_one("R-BOM-003", build_inputs(self.ws, d, bom_rows=rows, config=declared, tag="f"))))
+        self.assertEqual(self._r1("10k", "10k", "ok").reason, "")  # nothing to say when every value is read
+
+    def test_own_probe_a_detached_grade_letter_is_read_both_ways(self):
+        # K, M and G are multipliers and EIA tolerance grades; F is a unit and a grade.
+        for a, b in (("10", "10 K"), ("10", "10 M"), ("10", "10 G"), ("10k", "10 K"), ("4M7", "4.7 M"), ("10k F", "10k F")):
+            r = self._cmp(a, b)
+            self.assertIsNone(r.match, (a, b))  # the first three were definite mismatches, the last a definite conflict
+            self.assertIn("may be a tolerance grade or part of the value", r.reason, (a, b))
+        self.assertIn("variant:BASE:refdes:R1", indeterminate_subjects(self._r1("10", "10 K", "a")))
+        # Both readings agree, or nothing is written apart: the result stands.
+        for a, b, expected in (("10 K", "10 K", True), ("10k J", "10k", True), ("10K", "10k", True), ("10 k", "10k", True),
+                               ("10K", "10", False), ("10 K", "22 K", False)):
+            self.assertIs(self._cmp(a, b).match, expected, (a, b))
+        # Outside a numeric class the text is compared whole.
+        self.assertFalse(values_match("LM317 K", "LM317", identifier=True))
+
+    def test_own_probe_edif_structure_is_stated_once(self):
+        lines = edif_text(pilot_design()).splitlines()
+
+        def find(prefix: str, start: int = 0) -> int:
+            return next(k for k in range(start, len(lines)) if lines[k].strip().startswith(prefix))
+
+        def indent(k: int) -> str:
+            return lines[k][:len(lines[k]) - len(lines[k].lstrip())]
+
+        def refused(changed: list, message: str) -> None:
+            with self.assertRaises(EdifError) as caught:
+                parse_altium_edif("\n".join(changed))
+            self.assertIn(message, str(caught.exception))
+
+        view = find("(view ", find("(cell (rename CELL_U1"))
+        iface = find("(interface", view)
+        iface_end = next(k for k in range(iface, len(lines)) if lines[k].strip() == ")")
+        extra = [indent(iface) + "(interface", indent(iface) + '  (port (rename &9 "9") (direction INOUT))', indent(iface) + ")"]
+        refused(lines[:iface_end + 1] + extra + lines[iface_end + 1:],  # was read as a part with one more pin
+                "cell 'CELL-U1' has more than one interface block")
+        joined = find("(Joined", find("(Net I2C_SCL"))
+        joined_end = next(k for k in range(joined, len(lines)) if lines[k].strip() == ")")
+        second = [indent(joined) + "(Joined", indent(joined) + "    (PortRef &6 (InstanceRef U2))", indent(joined) + ")"]
+        refused(lines[:joined_end + 1] + second + lines[joined_end + 1:],  # was read as one net holding both lists
+                "a net has more than one Joined block")
+        refused(lines[:joined + 2] + [lines[joined + 1]] + lines[joined + 2:], "lists pin U2.5 more than once")
+        design = find("(design ")
+        refused(lines[:design + 2] + [lines[design + 2].replace("SHEET_LIB", "NO_SUCH_LIB")] + lines[design + 2:],
+                "the design block has more than one library reference")  # the later, valid one used to win
+        contents = find("(contents")
+        refused(lines[:contents] + [lines[contents], indent(contents) + ")"] + lines[contents:],
+                "has more than one contents block")
+        self.assertEqual(len(parse_altium_edif("\n".join(lines)).nets), 11)  # positive control
+
+    def test_own_probe_a_property_stated_twice_with_two_values_is_disputed(self):
+        netlist = self.ws.root / "KINDS.NET"
+        netlist.write_bytes(protel2_kinds_text().encode("cp1252"))
+        plain = derive(netlist, "K", "A")
+        kinds = {"R9": "Standard (No BOM)", "NT1": "Net Tie (In BOM)"}
+        good = edif_text(plain, properties={c["refdes"]: {"Component Kind": kinds.get(c["refdes"], "Standard"), "Voltage Rating": "50V"}
+                                            for c in plain["components"]})
+        rows = good.splitlines()
+        at = next(k for k, row in enumerate(rows) if '"Voltage Rating"' in row and '"50V"' in row)
+        owner = next(rows[k].split()[1] for k in range(at, -1, -1) if rows[k].strip().startswith("(Instance "))
+
+        def derived(name: str, repeat: str) -> dict:
+            path = self.ws.root / name
+            path.write_bytes("\n".join(rows[:at + 1] + [repeat] + rows[at + 1:]).encode("cp1252"))
+            doc = derive(netlist, "K", "A", edif_path=path)
+            return doc, next(c for c in doc["components"] if c["refdes"] == owner)
+
+        doc, part = derived("same.EDF", rows[at])  # the export repeats properties; an identical repeat is one statement
+        self.assertEqual(part["parameters"]["Voltage Rating"], "50V")
+        self.assertNotIn("parameter_conflicts", part)
+        doc, part = derived("two.EDF", rows[at].replace('"50V"', '"16V"'))  # was read as 50V: the first one won
+        self.assertNotIn("Voltage Rating", part["parameters"])
+        self.assertEqual(part["parameter_conflicts"], ["Voltage Rating"])
+        self.assertIn(f"{owner} 'Voltage Rating' (stated more than once in the EDIF with different values)",
+                      doc["capabilities"]["component_parameters"]["note"])
+
+    def test_own_probe_a_bound_that_contradicts_the_record_is_not_used(self):
+        def entry(value: float) -> dict:
+            return {"value": value, "basis": "datasheet", "source": "test"}
+
+        def full(s):  # every guaranteed figure present and consistent with the typical ones
+            s["controller"] = dict(s["controller"], fsw_bounds_hz={"min": 490e3, "typ": 500e3, "max": 510e3, "source": "test"},
+                                   t_delay_isns_max_s=entry(100e-9), ton_min_max_s=entry(60e-9), toff_min_max_s=entry(120e-9))
+            s["inductor"]["l_min_over_current_h"] = entry(3.6e-6)
+            s["inductor"]["i_sat_min_over_temperature_a"] = entry(30.0)
+            s["inductor"]["i_rms_rated_a"] = dict(entry(20.0), at_ambient_c=85, rise_c=40)
+            s["mosfet"] = dict(s["mosfet"], qg_c=dict(s["mosfet"]["qg_c"], at_vgs_v=10.0))
+            s["netlist"]["r_shunt_ohm"]["power_rating_w"] = 5.0
+
+        capped = ("D-1", "L-2", "I-1", "I-2", "I-3", "Q-2")
+        sound = self._buck(full)
+        self.assertNotIn("R-1", sound)
+        self.assertEqual({k: sound[k].verdict for k in capped}, dict.fromkeys(capped, buck.OK))  # positive control
+
+        def with_change(change):
+            def apply(s):
+                full(s)
+                change(s)
+            return self._buck(apply)
+
+        cases = (  # (change, record.field, a check that was OK on the bad figure, why)
+            (lambda s: s["inductor"].update(l_min_over_current_h=entry(1.0)), "inductor.l_min_over_current_h", "I-1",
+             "above the bottom of the tolerance band at zero current"),
+            (lambda s: s["inductor"].update(l_min_over_current_h=entry(-1e-6)), "inductor.l_min_over_current_h", "I-1",
+             "is not a finite positive number"),
+            (lambda s: s["inductor"].update(i_sat_min_over_temperature_a=entry(500.0)), "inductor.i_sat_min_over_temperature_a", "I-2",
+             "above the typical 25 C current for a 30% drop"),
+            (lambda s: s["inductor"].update(i_rms_rated_a=entry(20.0)), "inductor.i_rms_rated_a", "L-2",
+             "does not state the ambient temperature and temperature rise"),
+            (lambda s: s["controller"].update(t_delay_isns_max_s=entry(1e-12)), "controller.t_delay_isns_max_s", "I-3",
+             "a maximum cannot be below it"),
+            (lambda s: s["controller"].update(ton_min_max_s=entry(1e-12)), "controller.ton_min_max_s", "D-1",
+             "a maximum cannot be below it"),
+            (lambda s: s["controller"].update(fsw_bounds_hz={"min": 510e3, "typ": 500e3, "max": 490e3, "source": "test"}),
+             "controller.fsw_bounds_hz", "D-1", "not in order"),
+            (lambda s: s["controller"].update(fsw_bounds_hz={"min": 1.0, "typ": 1.5, "max": 2.0, "source": "test"}),
+             "controller.fsw_bounds_hz", "D-1", "does not overlap"),
+        )
+        for change, name, ident, why in cases:
+            checks = with_change(change)
+            self.assertEqual(checks[ident].verdict, buck.VERIFY, name)  # each was OK: the figure was used as given
+            self.assertEqual(checks["R-1"].verdict, buck.CANNOT, name)
+            self.assertIn(name, checks["R-1"].summary)
+            self.assertIn(why, dict(checks["R-1"].numbers)[name], name)
+        # The report shows what was set aside.
+        stage = buck.load_stage(EXAMPLE_STAGE, PARTS)
+        full(stage)
+        stage["inductor"]["l_min_over_current_h"] = entry(1.0)
+        self.assertIn("Guaranteed figures in the part records", buck.to_markdown(stage, buck.review(stage)))
+        self.assertNotIn("R-1", self._buck(lambda s: None))  # the shipped example carries no such figure
 
 
 if __name__ == "__main__":

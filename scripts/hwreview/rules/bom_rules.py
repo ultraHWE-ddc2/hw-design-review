@@ -207,7 +207,7 @@ class _AttributeAgreement(Rule):
 
 class ValueAgreement(_AttributeAgreement):
     rule_id = "R-BOM-003"
-    version = "1.11.0"
+    version = "1.12.0"
     title = "Component value agrees between netlist and BOM"
     description = (
         "Nominal values are compared numerically when both parse (4k7 = 4.7 kOhm = 4700), unit-aware, with "
@@ -229,9 +229,11 @@ class ValueAgreement(_AttributeAgreement):
         "a value are indeterminate too, with the textual agreement recorded as evidence. The letter-as-decimal-point "
         "form written apart (10 R 5, 10 k5) is read as one value; a fraction (1/2) is one token, read as a power "
         "rating or left unread; numeric text left after the value (a short bare number, k5, 1/2, 2Ohm) makes the "
-        "comparison indeterminate before any nominal comparison; an unsigned exponent (1E3) is read on a numeric "
-        "part class; a single letter written apart after the value that may be a tolerance grade (F, G, J, K, M, D, "
-        "C, B) is indeterminate rather than a unit mismatch."
+        "comparison indeterminate before any nominal comparison, and so does any other text after the value that "
+        "holds a digit and is not a recognised attribute or a package code (four digits, or five with a leading "
+        "zero); an unsigned exponent (1E3) is read on a numeric part class; a single capital letter written apart "
+        "after the value that may be a tolerance grade (F, G, J, K, M, D, C, B) is read both ways, and the "
+        "comparison is indeterminate when the two readings differ."
     )
     severity = Severity.HIGH
     required_capabilities = frozenset({Capability.COMPONENT_VALUES})
@@ -248,6 +250,18 @@ class ValueAgreement(_AttributeAgreement):
         expected = config.value_units.get(refdes_prefix(ref)) if letter_point else None
         return compare_values(design_value, bom_value, ("netlist", "BOM"), letter_point, identifier=not letter_point,
                               expected_unit=expected, unit_required=letter_point)
+
+    def evaluate(self, inputs: ReviewInputs) -> RuleEvaluation:
+        ev = super().evaluate(inputs)
+        # Identical text that is not a value, on a part class declared numeric, is undecided (round
+        # 12, point 1). On a board whose value field holds part numbers that is every resistor and
+        # capacitor, and the remedy is a declaration, so the rule says which one.
+        unread = sum(1 for r in ev.results if "but neither is read as a value" in r.message)
+        if unread and not ev.reason:
+            ev.reason = (f"{unread} subject(s) carry the same text on both sides that is not read as a value. If the value "
+                         "field of those part classes holds a part number on this board, declare it by taking the class "
+                         "out of passive_value_prefixes; the texts are then compared as part names")
+        return ev
 
 
 class FootprintAgreement(_AttributeAgreement):

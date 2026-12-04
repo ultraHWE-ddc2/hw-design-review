@@ -132,6 +132,7 @@ class EdifCell:
     ports: dict[str, str] = field(default_factory=dict)  # identifier (casefolded) -> pin number
     directions: dict[str, str] = field(default_factory=dict)  # pin number -> EDIF direction, upper case
     has_contents: bool = False
+    interfaces: int = 0  # interface blocks seen in this definition; one is supported
 
 
 @dataclass
@@ -203,6 +204,7 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
     repeat_of: EdifCell | None = None  # the earlier definition, while reading a repeated cell
     instance: EdifInstance | None = None
     net_nodes: list[tuple[str, str, int]] | None = None
+    net_joined = 0  # Joined blocks seen in the net being read
     design_blocks = 0
     design_cell: str | None = None
     design_library: str | None = None
@@ -279,6 +281,8 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
                         problem(line_no, f"{instance.designator} has more than one library reference; one is supported")
                     instance.library = match.group("bare").casefold()
                 elif inside("design", "cellref"):
+                    if design_library is not None:
+                        problem(line_no, "the design block has more than one library reference; one is supported")
                     design_library = match.group("bare").casefold()
                 else:
                     problem(line_no, "library reference outside a component instance or the design block")
@@ -314,7 +318,21 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
             if cell is None or not inside("cell", "view"):
                 problem(line_no, "contents outside a cell")
             else:
+                if cell.has_contents:
+                    problem(line_no, f"cell {cell.name!r} has more than one contents block; one is supported")
                 cell.has_contents = True
+        elif kind == "interface":
+            # Structure that is stated once is read once. A second interface, contents or Joined
+            # block is not merged into the first: the file is refused (A-78 and our own probes).
+            if cell is not None and inside("cell", "view"):
+                if cell.interfaces:
+                    problem(line_no, f"cell {cell.name!r} has more than one interface block; one is supported")
+                cell.interfaces += 1
+        elif kind == "joined":
+            if net_nodes is not None and inside("net"):
+                if net_joined:
+                    problem(line_no, "a net has more than one Joined block; one is supported")
+                net_joined += 1
         elif kind == "instance":
             ident, name = _name(match)
             instance = EdifInstance(name.upper(), line_no)
@@ -359,6 +377,7 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
         elif kind == "net":
             ident, name = _name(match)
             net_nodes = []
+            net_joined = 0
             if not inside("cell", "view", "contents"):
                 problem(line_no, "net outside a sheet's contents")
             elif ident in net_idents:
@@ -429,6 +448,9 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
             if pin is None:
                 problems.append(f"line {node_line}: net {name!r} refers to pin {port_id!r} of {inst.designator}, "
                                 f"which its cell {found.name!r} does not list")
+                continue
+            if (inst.designator, pin) in resolved:
+                problems.append(f"line {node_line}: net {name!r} lists pin {inst.designator}.{pin} more than once")
                 continue
             resolved.append((inst.designator, pin))
         result.nets.append((name, tuple(resolved), line))

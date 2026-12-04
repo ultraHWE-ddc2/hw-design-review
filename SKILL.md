@@ -42,7 +42,7 @@ F-7) and code review rounds 6 and 7 (findings A-48 to A-52, plus F-8 to F-10
 from a sweep of the drive analysis) define this scope. The first run on a real
 Altium export added F-11 and F-12, and fitting read from BOMs that list
 fitted parts only. The rule list is the
-superseding baseline `1A-2026-11-30-r8` (review rounds 9 to 11: A-53 to A-57, A-64 to A-66, A-71 to A-73);
+superseding baseline `1A-2026-11-30-r9` (review rounds 9 to 12: A-53 to A-57, A-64 to A-66, A-71 to A-73, A-77, A-78);
 `references/rules_1A.md` gives its history back to the kickoff freeze
 `1A-2026-11-16`.
 
@@ -393,8 +393,8 @@ python -I scripts/hwreview_cli.py calc-buck --stage stage.json --parts parts_lib
 
 ## 1A exit criteria (from the proposal)
 
-1A is accepted only when, for the superseding frozen baseline `1A-2026-11-30-r8`
-(the kickoff freeze `1A-2026-11-16` was revised eleven times to correct
+1A is accepted only when, for the superseding frozen baseline `1A-2026-11-30-r9`
+(the kickoff freeze `1A-2026-11-16` was revised twelve times to correct
 reviewed defects; every rule version change is recorded):
 
 1. the parser reconciles with an independent ECAD connectivity report;
@@ -404,16 +404,21 @@ reviewed defects; every rule version change is recorded):
 5. fix closure follows the lifecycle rule above;
 6. the coverage matrix is populated.
 
-Status: review rounds 4 to 6 accepted criteria 4, 5 and 6. Review round 11
-(on `1A-2026-11-30-r7`) closed A-65 and A-66, accepted the per-layer report
-for a normal complete run, did **not** accept criteria 1, 2 or 3, and raised
-A-71 to A-73 against the frozen rules. Those are fixed in `1A-2026-11-30-r8`
-and await re-review. Criterion 1 also needs a reconciliation of exports taken
+Status: review rounds 4 to 6 accepted criteria 4, 5 and 6. Review round 12
+(on `1A-2026-11-30-r8`) closed A-72 and A-73, did **not** accept criteria 1, 2
+or 3, and raised A-77 (value comparison) and A-78 (EDIF references) against
+the frozen rules. Those, the rulings on points 1 to 4 and further defects of
+the same patterns found by our own probes are fixed in `1A-2026-11-30-r9` and
+await re-review. Criterion 1 also needs a reconciliation of exports taken
 from one saved project state, kept with the raw files, their hashes and an
-explanation of any discrepancy. Reliance on layer 1 passes is **not lifted**:
-the tool runs as an evidence-gathering pilot whose results are checked
+explanation of any discrepancy, and the EDIF 2 0 0 clause on identifier case
+is still to be verified. Reliance on layer 1 passes is **not lifted**: the
+tool runs as an evidence-gathering pilot whose results are checked
 independently. Layers 2 and 3 are exploratory. Read each layer's own outcome
 in the report's "Outcome by layer" table, not the run's single label. The
 improvement the reviewer ranks first for recovering coverage safely is
-authoritative, reusable pin-role data per library part; it is not built.
+authoritative, reusable pin-role data per library part. The reviewer has
+stated its minimum form (exact library identity, explicit roles, a complete
+pin inventory, supply dependencies, evidence, engineering sign-off); it is
+not built.
 

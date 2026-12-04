@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field
+from typing import Any
 from pathlib import Path
 
 from ..jsonio import loads as strict_loads
@@ -194,6 +195,70 @@ def ripple_check(ident: str, title: str, parts: list[dict], total_rms: float, fs
                  numbers, basis, "Establish the current in each capacitor from impedance data over frequency, or by measurement.")
 
 
+def rejected_bounds(ctrl: dict, ind: dict, net: dict) -> list[tuple[str, str, str]]:
+    """Guaranteed figures that cannot be relied on as bounds: (record, field, reason).
+
+    A figure offered as a guaranteed bound is used only when it is a finite
+    positive number on the conservative side of the typical or nominal figure
+    the same record carries, and states the conditions it needs. A "lower
+    bound" on inductance above the bottom of the tolerance band, a "maximum"
+    delay shorter than the single figure on record, or frequency bounds that
+    miss what the fitted resistor gives, contradict the record. Using one
+    would turn a wrong entry into an OK, so it is set aside and reported
+    (round 12: the pattern of A-79 to A-81, found by our own probe).
+    """
+    out: list[tuple[str, str, str]] = []
+
+    def number(entry: Any, key: str = "value") -> float | None:
+        value = entry.get(key) if isinstance(entry, dict) else None
+        usable = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+        return float(value) if usable else None
+
+    def check(record: str, source: dict, name: str, holds, reason) -> None:
+        if source.get(name) is None:
+            return
+        value = number(source[name])
+        if value is None:
+            out.append((record, name, "is not a finite positive number"))
+        elif not holds(value):
+            out.append((record, name, reason(value)))
+
+    l_floor = val(ind["l_h"]) * (1 - ind["l_h"]["tol"])
+    check("inductor", ind, "l_min_over_current_h", lambda v: v <= l_floor * (1 + 1e-9),
+          lambda v: f"{v * 1e6:g} uH is above the bottom of the tolerance band at zero current ({l_floor * 1e6:g} uH); "
+                    "inductance does not rise with current")
+    sat30 = val(ind["i_sat_30pct_a"])
+    check("inductor", ind, "i_sat_min_over_temperature_a", lambda v: v <= sat30,
+          lambda v: f"{v:g} A is above the typical 25 C current for a 30% drop in inductance ({sat30:g} A); a guaranteed "
+                    "minimum over temperature cannot exceed it")
+    for name, typical in (("t_delay_isns_max_s", "t_delay_isns_s"), ("ton_min_max_s", "ton_min_s"), ("toff_min_max_s", "toff_min_s")):
+        floor = val(ctrl[typical])
+        check("controller", ctrl, name, lambda v, floor=floor: v >= floor,
+              lambda v, floor=floor, typical=typical: f"{v * 1e9:g} ns is below the figure on record as {typical} "
+                                                      f"({floor * 1e9:g} ns); a maximum cannot be below it")
+    rated = ind.get("i_rms_rated_a")
+    if rated is not None:
+        if number(rated) is None:
+            out.append(("inductor", "i_rms_rated_a", "is not a finite positive number"))
+        elif not all(isinstance(rated.get(k), (int, float)) and not isinstance(rated.get(k), bool) for k in ("at_ambient_c", "rise_c")):
+            out.append(("inductor", "i_rms_rated_a", "does not state the ambient temperature and temperature rise it "
+                                                     "applies to (at_ambient_c, rise_c)"))
+    bounds = ctrl.get("fsw_bounds_hz")
+    if bounds is not None:
+        lo, mid, hi = (number(bounds, k) for k in ("min", "typ", "max"))
+        if lo is None or mid is None or hi is None:
+            out.append(("controller", "fsw_bounds_hz", "minimum, typical and maximum are not all finite positive numbers"))
+        elif not lo <= mid <= hi:
+            out.append(("controller", "fsw_bounds_hz", "minimum, typical and maximum are not in order"))
+        else:
+            est_lo, _est, est_hi = frequency_bracket(ctrl["rt_points"]["points_ohm_hz"], val(net["r_rt_ohm"]), net["r_rt_ohm"]["tol"])
+            if hi < est_lo or lo > est_hi:
+                out.append(("controller", "fsw_bounds_hz",
+                            f"{lo / 1e3:g} to {hi / 1e3:g} kHz does not overlap the {est_lo / 1e3:.0f} to {est_hi / 1e3:.0f} kHz "
+                            "the fitted RT resistor gives by the datasheet's own table"))
+    return out
+
+
 def frequency_bracket(points: list[list[float]], r_rt: float, tol: float) -> tuple[float, float, float]:
     """Bracket the switching frequency from datasheet (RT, fsw) points.
 
@@ -214,6 +279,23 @@ def review(p: dict) -> list[Check]:
     vin_min, vin_nom, vin_max = val(intent["vin_min_v"]), val(intent["vin_nom_v"]), val(intent["vin_max_v"])
     vout, iout, fsw_intent = val(intent["vout_v"]), val(intent["iout_max_a"]), val(intent["fsw_hz"])
     checks: list[Check] = []
+
+    # ---------------------------------------------------------------- guaranteed figures that cannot be bounds
+    rejected = rejected_bounds(ctrl, ind, net)
+    if rejected:
+        # Set aside, so that every check below falls back to what it does without the figure.
+        ctrl = {k: v for k, v in ctrl.items() if ("controller", k) not in {(r, f) for r, f, _why in rejected}}
+        ind = {k: v for k, v in ind.items() if ("inductor", k) not in {(r, f) for r, f, _why in rejected}}
+        checks.append(Check(
+            "R-1", "Guaranteed figures in the part records", CANNOT,
+            f"{len(rejected)} figure(s) offered as guaranteed bounds contradict the same record or lack their conditions, "
+            "and are not used: " + ", ".join(f"{record}.{name}" for record, name, _why in rejected)
+            + ". The checks that would rest on them are judged as if they were absent.",
+            [(f"{record}.{name}", why) for record, name, why in rejected],
+            ["A guaranteed bound must be a finite positive number on the conservative side of the typical or nominal "
+             "figure in the same record, with the conditions it applies to"],
+            "Correct the part record or the stage description against the datasheet.",
+        ))
 
     # ---------------------------------------------------------------- output voltage set point
     top, bottom = net["r_fb_top_ohm"], net["r_fb_bottom_ohm"]
@@ -446,6 +528,9 @@ def review(p: dict) -> list[Check]:
         ["Full load: P = Irms^2 x R with Irms^2 = Iout^2 + dI^2 / 12 at the largest ripple and R at +tolerance",
          "Current limit: P <= Ipeak^2 x R with Ipeak = Vcs,max / R + (Vin,max / L,min) x tdelay, taken at the worse end "
          "of the resistor tolerance for each term; the RMS current cannot exceed the peak",
+         "That bound holds when the delay covers the whole interval from the threshold being crossed to the switch "
+         "turning off, the inductance bound covers that current excursion, and no more than Vin,max is across the "
+         "inductor. It bounds electrical power; it is not a thermal qualification of the resistor",
          "The power limit is a placeholder policy value, to be replaced with one that states its temperature and "
          "mounting basis", rs["part"]],
         ("Needs " + (", ".join(not_on_record) + " in the part records, and " if not_on_record else "")

@@ -431,8 +431,14 @@ def build_design(
     no_bom_means_not_fitted: bool = False,
     edif_parameters: dict[str, dict[str, str]] | None = None,
     edif_sha256: str | None = None,
+    edif_disputed: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
-    """Assemble a ``hwreview.design/1`` document, its capability report and derivation block."""
+    """Assemble a ``hwreview.design/1`` document, its capability report and derivation block.
+
+    ``edif_disputed`` names, per part, the parameters the EDIF export states
+    more than once with different values. They are treated like a parameter
+    the two exports state differently: dropped and listed, never chosen.
+    """
     pin_attrs = pin_attrs or {}
     pin_columns = pin_columns or set()
     problems: list[str] = []
@@ -446,10 +452,14 @@ def build_design(
                             "export both from the same saved project state")
         for ref, info in netlist.components.items():
             merged, differing = merge_parameters(info.get("parameters") or {}, edif_parameters.get(ref, {}))
+            twice = sorted((edif_disputed or {}).get(ref, []))
+            for name in twice:
+                merged.pop(name, None)  # the netlist's text is not preferred over an EDIF that contradicts itself
             info["parameters"] = merged
-            info["parameter_conflicts"] = sorted(name for name, _a, _b in differing)
+            info["parameter_conflicts"] = sorted({name for name, _a, _b in differing} | set(twice))
             info["kind"] = merged.get(COMPONENT_KIND)
             disagreements += [f"{ref} {name!r} (netlist {a!r}, EDIF {b!r})" for name, a, b in differing]
+            disagreements += [f"{ref} {name!r} (stated more than once in the EDIF with different values)" for name in twice]
     if no_bom_means_not_fitted:
         no_kind = sorted((r for r, info in netlist.components.items() if not info.get("kind")), key=natural_key)
         if netlist.version != 2:
@@ -641,18 +651,27 @@ def derive(
     netlist = parse_protel(read_text(netlist_path))
     attrs, columns = load_pin_attributes(pins_path) if pins_path else ({}, set())
     edif_parameters = None
+    edif_disputed: dict[str, list[str]] = {}
     if edif_path:
         try:
             edif = read_altium_edif(edif_path)
         except EdifError as exc:
             raise AltiumParseError(exc.problems) from exc
-        edif_parameters = {ref: {name: values[0].strip() for name, values in inst.properties.items()
-                                 if name not in EDIF_BOOKKEEPING and values and values[0].strip()}
-                           for ref, inst in edif.instances.items()}
+        edif_parameters = {}
+        for ref, inst in edif.instances.items():
+            # The export repeats properties. Identical repeats are one statement; a property stated
+            # with two different values is disputed, not settled by whichever comes first.
+            stated = {name: {value.strip() for value in values} for name, values in inst.properties.items()
+                      if name not in EDIF_BOOKKEEPING and values}
+            edif_parameters[ref] = {name: next(iter(texts)) for name, texts in stated.items()
+                                    if len(texts) == 1 and next(iter(texts))}
+            twice = sorted(name for name, texts in stated.items() if len(texts) > 1)
+            if twice:
+                edif_disputed[ref] = twice
     return build_design(
         netlist, name, revision, sha256_text(netlist_path), attrs, columns,
         sha256_text(pins_path) if pins_path else None, pins_complete_asserted_by, no_erc_means_no_connect,
-        no_bom_means_not_fitted, edif_parameters, sha256_text(edif_path) if edif_path else None,
+        no_bom_means_not_fitted, edif_parameters, sha256_text(edif_path) if edif_path else None, edif_disputed,
     )
 
 

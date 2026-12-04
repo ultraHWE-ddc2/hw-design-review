@@ -31,7 +31,12 @@ code from the inputs, so identical inputs give identical results.
 #: 0.11.0: review round 11 (A-71 to A-76): numeric classes keep case and refuse unread values, a part is not
 #: powered from its own output, one EDIF net per identifier, and buck verdicts carry the quality of their
 #: bounds (ruleset 1A-2026-11-30-r8; the 1B rules are unchanged).
-__version__ = "0.11.0"
+#: 0.12.0: review round 12 (A-77 to A-81) and our own probes of the same patterns: text that may change a
+#: value leaves the comparison undecided, a letter that may be a tolerance grade is read both ways, EDIF
+#: structure is stated once, a property stated twice with two values is disputed, and a buck bound is used
+#: in the arithmetic it governs and set aside when it contradicts its record (ruleset 1A-2026-11-30-r9; the
+#: 1B rules are unchanged).
+__version__ = "0.12.0"
 
 #: Schema identifier every typed design file must declare.
 SCHEMA_DESIGN = "hwreview.design/1"

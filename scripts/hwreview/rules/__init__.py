@@ -20,7 +20,7 @@ from .variants import DriverLostAfterDnp, OptionGroupFitting, SinglePinAfterDnp
 #: value comparison (F-11, F-12). r5: fitting can be read from BOMs that list fitted parts only.
 #: r6: review round 9 (A-53 to A-57 and two rulings). r7: review round 10 (A-64 to A-66 and
 #: rulings 6 and 7). r8: review round 11 (A-71 to A-73). See references/rules_1A.md.
-RULESET_ID = "1A-2026-11-30-r8"
+RULESET_ID = "1A-2026-11-30-r9"
 
 RULES_1A: tuple[Rule, ...] = (
     ParserConnectivityValidation(),

@@ -1,6 +1,6 @@
 # 1B rule list (draft) and the three layers
 
-Draft `1B-2026-11-30-d3`, revised after review rounds 9 and 10 (A-57 to A-63, A-67 to A-70). Not frozen. Round 11 changed the buck trial only (A-74 to A-76); the two draft rules are unchanged. A run
+Draft `1B-2026-11-30-d3`, revised after review rounds 9 and 10 (A-57 to A-63, A-67 to A-70). Not frozen. Rounds 11 and 12 changed the buck trial only (A-74 to A-76, A-79 to A-81); the two draft rules are unchanged. A run
 executes the frozen 1A rules and these rules together; its manifest records
 the identifier `<1A ruleset>+<1B ruleset>` and every rule version.
 
@@ -141,8 +141,8 @@ result, so the evidence of every finding quotes the parameter text it used.
   the stage states a value over a record's, the "within limits" section says
   so and names them. The switching frequency is an estimate until the
   datasheet's equation is in the part record, so that check is never better
-  than VERIFY, and saturation is called within limits only with a fifth to
-  spare, because the figures are typical values at 25 C.
+  than VERIFY, and a comparison with typical saturation or heat figures is
+  never called within limits, whatever the margin.
 - **A verdict carries the quality of what it rests on** (A-76). The switching
   frequency is an estimate, the saturation and heat figures on record are
   typical values at 25 C, and the gate charge is on record without its
@@ -169,6 +169,18 @@ result, so the evidence of every finding quotes the parameter text it used.
   gate voltage and a figure taken below the drive is not an upper bound.
   Tests assert that changing a bound's value or applicability changes the
   verdict, not only that adding the field unlocks OK.
+- **A guaranteed figure that contradicts its own record is not used** (own
+  probe after A-79 to A-81). Each one must be a finite positive number on the
+  conservative side of the typical or nominal figure the same record carries:
+  `l_min_over_current_h` at or below the bottom of the tolerance band at zero
+  current; `i_sat_min_over_temperature_a` at or below the typical 25 C current
+  for a 30% drop; `t_delay_isns_max_s`, `ton_min_max_s` and `toff_min_max_s`
+  at or above the single figures on record; `fsw_bounds_hz` in order and
+  overlapping what the fitted RT resistor gives by the datasheet's table;
+  `i_rms_rated_a` with its ambient temperature and rise. A figure that fails
+  is set aside, the checks that would rest on it are judged as if it were
+  absent, and check R-1 (CANNOT JUDGE) names it with the reason. Before this,
+  an inductance "lower bound" of 1 H, or a negative one, turned I-1 to OK.
 - **Capacitor ripple is never called within limits** (A-62, A-68, A-74). The
   current in one capacitor of a parallel bank is not bounded by the total:
   between branches of opposite reactance a circulating current can exceed
@@ -185,7 +197,11 @@ result, so the evidence of every finding quotes the parameter text it used.
   comparator delay. That is a bound only with a maximum delay and a lower
   bound on inductance over the current excursion in the part records, the
   condition the saturation check uses; otherwise it is an estimate and the
-  verdict is VERIFY. The power
+  verdict is VERIFY. The bound holds when the delay covers the whole interval
+  from the threshold being crossed to the switch turning off, the inductance
+  bound covers that current excursion, and no more than the maximum input
+  voltage is across the inductor; it bounds electrical power and is not a
+  thermal qualification of the resistor (round 12, point 9). The power
   limit is a policy value in the stage description, a placeholder until a
   resistor derating policy with its temperature and mounting basis is given.
 - **Saturation against the current limit** is never "within limits" on a
