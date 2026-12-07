@@ -1,6 +1,6 @@
 # 1B rule list (draft) and the three layers
 
-Draft `1B-2026-11-30-d3`, revised after review rounds 9 and 10 (A-57 to A-63, A-67 to A-70). Not frozen. Rounds 11 and 12 changed the buck trial only (A-74 to A-76, A-79 to A-81); the two draft rules are unchanged. A run
+Draft `1B-2026-11-30-d4`, revised after review rounds 9, 10 and 13 (A-57 to A-63, A-67 to A-70, and the reviewer's item f on R-I2C-001). Not frozen. Rounds 11 to 13 also changed the buck trial (A-74 to A-76, A-79 to A-81, A-84, A-85). A run
 executes the frozen 1A rules and these rules together; its manifest records
 the identifier `<1A ruleset>+<1B ruleset>` and every rule version.
 
@@ -22,7 +22,7 @@ records, and a description of each circuit's design intent.
 | Rule | Version | Check | Needs (capabilities) | Inputs and configuration | Default severity | Indeterminate / not applicable when |
 | --- | --- | --- | --- | --- | --- | --- |
 | R-DER-001 | 1.0.0 | For every two-terminal capacitor, the largest voltage the declared rail ranges allow across it, against its rated voltage from the library. Above the rating: High. Above the declared derating limit: Medium | component_parameters | design; rail_voltages, derating_policy, capacitor_prefixes | Medium | rail_voltages or derating_policy not declared; a terminal on a net of undeclared voltage (the net is reported, the capacitor is not judged); rated voltage missing, unreadable or stated twice with different values; not a two-terminal part |
-| R-I2C-001 | 1.2.0 | For each declared bus line and each variant, each segment of the line that holds a device pin: a pull-up must be fitted (High if none, which also catches a device cut off by an unfitted series resistor); the effective pull-up must be at least (Vrail - 0.4 V) / Isink for the declared mode, and at most trise / (0.8473 x Cbus) when the bus capacitance is declared | component_parameters | design, BOMs; i2c_buses, rail_voltages, resistor_prefixes, fitting_from_boms | Medium | i2c_buses or rail_voltages not declared; bus capacitance not declared (the message gives the capacitance the fitted pull-up supports); fitting unknown for a pull-up or a series resistor; resistance missing or unreadable. Not applicable when i2c_buses is declared as [] |
+| R-I2C-001 | 1.3.0 | For each declared bus line and each variant, each segment of the line that holds a device pin: a pull-up must be fitted (High if none, which also catches a device cut off by an unfitted series resistor); the effective pull-up must be at least (Vrail - 0.4 V) / Isink for the declared mode, and at most trise / (0.8473 x Cbus) when the bus capacitance is declared | component_parameters | design, BOMs; i2c_buses, rail_voltages, resistor_prefixes, fitting_from_boms | Medium | i2c_buses or rail_voltages not declared; bus capacitance not declared (the message gives the capacitance the fitted pull-up supports); fitting unknown for a pull-up or a series resistor; resistance missing or unreadable. Not applicable when i2c_buses is declared as [] |
 
 ### R-DER-001 in detail
 
@@ -73,9 +73,12 @@ records, and a description of each circuit's design intent.
   is `0.8473 x R x C`.
 - **A rating that is not a finite number is unreadable** (A-70): a text such as
   400 digits followed by `V` overflows to infinity, and is indeterminate.
-- **Resistance** is the library parameter `Resistance` or `Value`, read as a
-  number, an optional `m`, `k`, `M` or `G`, and an ohm unit (`R`, `O`, `Ohm`,
-  the ohm sign). `4k7` and `10k` are not read.
+- **Resistance** is the library parameter `Resistance` or `Value` of a part
+  in a declared resistor class. It is read with or without a unit (`10kR`,
+  `6.49kO`, `4.7k`, `33`, `4k7`): on a resistor a number with no unit is a
+  resistance (round 13, item f). The number is read by the value parser the
+  BOM rules use, so a unit of another dimension, or any text left after the
+  value, is unreadable here too.
 - **Not judged:** bus capacitance itself (declare it); the sink capability,
   low-level voltage and input thresholds of each device (the specification's
   0.4 V at 3 mA, or 20 mA in fast-mode plus, is used for every device and
@@ -181,6 +184,25 @@ result, so the evidence of every finding quotes the parameter text it used.
   is set aside, the checks that would rest on it are judged as if it were
   absent, and check R-1 (CANNOT JUDGE) names it with the reason. Before this,
   an inductance "lower bound" of 1 H, or a negative one, turned I-1 to OK.
+  Round 13 changed two of these conditions. A saturation bound must state
+  the inductance drop it is defined at (`at_drop_pct`); it is compared with a
+  typical figure only when that figure uses the same drop, and it is usable
+  only at a drop the design's policy permits (`inductance_drop_max_pct`).
+  The conditions of `i_rms_rated_a` must be physically meaningful: a finite
+  ambient and a positive rise.
+- **A datasheet RMS rating does not carry a thermal conclusion** (A-84). It
+  holds for its own ambient, temperature rise and test mounting. It can show
+  a FINDING (the current is above it) and cannot show that this board is
+  within limits. L-2 is OK only with a limit an engineer has reviewed for the
+  application, `intent.inductor_rms_limit_a` with `reviewed_by`, whose value
+  is the one compared. A limit above the part's rated RMS current, or above
+  the typical heat figure when no rating is on record, is set aside.
+- **A gate-charge maximum bounds the stage only when its conditions cover
+  it** (A-85): the gate voltage, drain voltage and drain current it was taken
+  at must each be on record and at or above the stage's highest drive
+  voltage, maximum input voltage and worst-case peak current. Otherwise Q-2
+  is VERIFY and says which condition is missing or short. How gate charge
+  changes with temperature is not on record and not judged.
 - **Capacitor ripple is never called within limits** (A-62, A-68, A-74). The
   current in one capacitor of a parallel bank is not bounded by the total:
   between branches of opposite reactance a circulating current can exceed

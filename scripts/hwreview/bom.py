@@ -455,29 +455,10 @@ _EXPONENT_UNSIGNED = re.compile(r"^(\d*\.?\d+)[eE](\d{1,3})$")
 #: so it makes the comparison indeterminate rather than a unit mismatch (round 12, point 3).
 _GRADE_LETTERS = "FGJKMDCB"
 _DETACHED_GRADE = re.compile(rf"\s[{_GRADE_LETTERS}]$")
-#: A chip package code written after a value ("0402", "1206", "01005"): four digits, or five with
-#: a leading zero. It is the one kind of digit-bearing text after a value that is taken as
-#: description without being read.
-_PACKAGE_CODE = re.compile(r"^(?:\d{4}|0\d{4})$")
-
-
-#: Text written only with the characters of a number, a multiplier, a prefix or a unit.
-_NUMBER_LIKE = re.compile(rf"^[\d.,+\-*/xX():@%eE{_PREFIXES}RrΩOoHhSsZzFfVvAaWw]+$")
-
-
-def _may_change_value(token: str) -> bool:
-    """True for text left after the nominal value of a numeric part that could change that value.
-
-    That is text that holds a digit, is written only with the characters of a number, a
-    multiplier, a prefix or a unit, and is neither a recognised attribute (voltage, power,
-    current, tolerance, dielectric) nor a package code: a short number ("5"), a decimal ("0.5"),
-    a prefix with digits ("k5", "5k"), a fraction ("1/2"), an exponent ("E3"), a multiplier
-    ("x2"), a second value ("10R"). The comparison is undecided until such text is read (A-77).
-    Text with any other letter ("AEC-Q200", a part number) is a word, kept as a note. A list of
-    the shapes that continue a number was tried first and missed "1,5k", "10 E3" and "10 0.5".
-    """
-    return (any(ch.isdigit() for ch in token) and bool(_NUMBER_LIKE.fullmatch(token))
-            and not _PACKAGE_CODE.fullmatch(token))
+#: The grade letters that are also a multiplier (K, M, G) or a unit (F). Written apart after a
+#: value, each has two readings. The others (J, D, C, B) cannot change the number.
+_AMBIGUOUS_GRADES = "FGKM"
+_PLAIN_GRADES = "JDCB"
 #: A number with a prefix and no unit ("10k"), and a unit on its own ("V").
 _PREFIXED = re.compile(rf"\d*\.?\d+[{_PREFIXES}]")
 _BARE_UNIT = re.compile(rf"(?:{_UNIT})")
@@ -681,7 +662,8 @@ _LEADING_ZERO = re.compile(r"0\d")
 
 def _compare_one_reading(a: str | None, b: str | None, labels: tuple[str, str] = ("first", "second"),
                          letter_point: bool = False, identifier: bool = False,
-                         expected_unit: str | None = None, unit_required: bool = False) -> ValueComparison:
+                         expected_unit: str | None = None, unit_required: bool = False,
+                         metadata_tokens: frozenset[str] = frozenset()) -> ValueComparison:
     """Compare nominal value and every attribute both sides state (A-35, A-43).
 
     ``identifier`` says the two texts name a part and are not an engineering
@@ -748,14 +730,21 @@ def _compare_one_reading(a: str | None, b: str | None, labels: tuple[str, str] =
         return ValueComparison(False, f"both sides state {unit_a}, which conflicts with the quantity declared for this "
                                       f"part class in value_units ({expected_unit})", "unit")
     if unit_required:
-        # Text after the nominal value that continues or restates a number ("5" in "10 5", "k5",
-        # "1/2", "2Ohm") can change the value. Neither agreement nor a mismatch is claimed until it
-        # is read (A-77, round 12 point 4).
+        # The value notation of a numeric part is a grammar: the nominal value, then recognised
+        # attributes (voltage, power, current, tolerance, dielectric, a tolerance grade letter).
+        # Any other text is unconsumed. What it means is not known: "milliohm" and a multiplication
+        # sign change the quantity as surely as "k5" does, and four digits are not a package code
+        # because they are four digits. Unconsumed text leaves the comparison undecided unless the
+        # engineer has declared that text as descriptive (value_metadata_tokens). Two attempts to
+        # tell harmless text from text that changes the number by its characters both leaked
+        # (A-77, A-82).
         for parsed, label in ((pa, labels[0]), (pb, labels[1])):
-            continued = [t for t in parsed.unparsed if _may_change_value(t)]
-            if continued:
-                return ValueComparison(None, f"{label} has numeric text after its value that was not interpreted "
-                                             f"({' '.join(continued)!r}), which may change the nominal value", "nominal")
+            unconsumed = [t for t in parsed.unparsed if t.casefold() not in metadata_tokens
+                          and not (len(t) == 1 and t in _PLAIN_GRADES)]  # J, D, C, B: a grade, never a multiplier
+            if unconsumed:
+                return ValueComparison(None, f"{label} has text after its value that was not interpreted "
+                                             f"({' '.join(unconsumed)!r}), which may change the nominal value; declare it in "
+                                             "value_metadata_tokens if it is descriptive", "nominal")
     if pa.bare is not None and pb.bare is not None:
         # Two numbers written without a prefix or unit are compared exactly. The tolerance below
         # exists for scaled values (4k7 against 4700); applied to all-digit part numbers it would
@@ -764,14 +753,6 @@ def _compare_one_reading(a: str | None, b: str | None, labels: tuple[str, str] =
             return ValueComparison(False, "numbers differ", "nominal")
     elif not _close(pa.number, pb.number):
         return ValueComparison(False, "nominal values differ", "nominal")
-    if unit_required:
-        # A unit or prefix left over on its own beside the value of a numeric part ("10kOhm H")
-        # may belong to that value. It is never passed over as stray text (A-71).
-        for parsed, label in ((pa, labels[0]), (pb, labels[1])):
-            loose = [t for t in parsed.unparsed if _UNIT_TOKEN.match(t)]
-            if loose:
-                return ValueComparison(None, f"{label} has a unit or prefix written apart from any number "
-                                             f"({' '.join(loose)!r}), so its value is not established", "unit")
     for parsed, label in ((pa, labels[0]), (pb, labels[1])):
         for kind, values in sorted(parsed.conflicting.items()):
             return ValueComparison(None, f"{label} states more than one {kind} ({', '.join(map(str, values))})", kind)
@@ -803,53 +784,62 @@ def _compare_one_reading(a: str | None, b: str | None, labels: tuple[str, str] =
 
 
 def _without_detached_grade(raw: str | None) -> tuple[str, str] | None:
-    """(the text without it, the letter) when a single tolerance-grade letter is written apart after the value."""
+    """(the text without it, the letter) when a grade letter that is also a multiplier or unit is written apart."""
     if not raw:
         return None
     tokens = re.sub(r"\s+", " ", raw.strip()).split(" ")
     for index in range(1, len(tokens)):
-        if len(tokens[index]) == 1 and tokens[index] in _GRADE_LETTERS:
+        if len(tokens[index]) == 1 and tokens[index] in _AMBIGUOUS_GRADES:
             return " ".join(tokens[:index] + tokens[index + 1:]), tokens[index]
     return None
 
 
 def compare_values(a: str | None, b: str | None, labels: tuple[str, str] = ("first", "second"),
                    letter_point: bool = False, identifier: bool = False,
-                   expected_unit: str | None = None, unit_required: bool = False) -> ValueComparison:
+                   expected_unit: str | None = None, unit_required: bool = False,
+                   metadata_tokens: frozenset[str] = frozenset()) -> ValueComparison:
     """Compare two values; see ``_compare_one_reading`` for the comparison itself.
+
+    ``metadata_tokens`` are texts the engineer has declared as descriptive in
+    a value field (a package code, a qualification mark), casefolded. On a
+    numeric part class any other text after the value leaves the comparison
+    undecided.
 
     On a numeric part class, a single capital letter written apart after the
     value ("10 K", "10k F", "4.7 M") may be a multiplier or unit, or an EIA
-    tolerance grade (F, G, J, K, M, D, C, B). Nothing in the field says which.
-    The comparison is made both ways, with the letter read as part of the
-    value and with it set aside; the result stands only when both readings
-    give it. Otherwise the comparison is undecided: never a pass and never a
-    definite mismatch on a reading that was chosen for the engineer (round 12,
-    point 3).
+    tolerance grade (F, G, K, M). Nothing in the field says which, and nothing
+    says the two sides follow the same convention. Each side is read both
+    ways, independently, and the result stands only when every pairing gives
+    it. So "10 K" against "10 K" is undecided: the texts agree, but whether
+    the value is 10 or 10 000 is not established (round 12 point 3, round 13
+    point 4). The letters J, D, C and B cannot change the number and are read
+    as a tolerance grade.
     """
     args = dict(labels=labels, letter_point=letter_point, identifier=identifier, expected_unit=expected_unit,
-                unit_required=unit_required)
+                unit_required=unit_required, metadata_tokens=metadata_tokens)
     result = _compare_one_reading(a, b, **args)
     if identifier or not unit_required or result.match is None:
         return result
     plain_a, plain_b = _without_detached_grade(a), _without_detached_grade(b)
     if plain_a is None and plain_b is None:
         return result
-    # A letter on both sides is read the same way on both; a letter on one side has two readings.
-    other = _compare_one_reading(plain_a[0] if plain_a else a, plain_b[0] if plain_b else b, **args)
-    if other.match == result.match:
+    readings_a = [a] + ([plain_a[0]] if plain_a else [])
+    readings_b = [b] + ([plain_b[0]] if plain_b else [])
+    outcomes = {_compare_one_reading(x, y, **args).match for x in readings_a for y in readings_b}
+    if outcomes == {result.match}:
         return result
     letter = (plain_a or plain_b)[1]  # type: ignore[index]
     return ValueComparison(None, f"a single letter written apart after the value ({letter!r}) may be a tolerance grade or "
-                                 "part of the value; the two readings give different results, so the value is not "
+                                 "part of the value; the readings give different results, so the value is not "
                                  "established", "unit")
 
 
 def values_match(a: str | None, b: str | None, letter_point: bool = False, identifier: bool = False,
-                 expected_unit: str | None = None, unit_required: bool = False) -> bool | None:
+                 expected_unit: str | None = None, unit_required: bool = False,
+                 metadata_tokens: frozenset[str] = frozenset()) -> bool | None:
     """Compare two values. None when either side is missing or the comparison cannot be decided."""
     return compare_values(a, b, letter_point=letter_point, identifier=identifier, expected_unit=expected_unit,
-                          unit_required=unit_required).match
+                          unit_required=unit_required, metadata_tokens=metadata_tokens).match
 
 
 def mark_unlisted_parts(boms: tuple[Bom, ...], expected: Mapping[str, bool | None]) -> tuple[Bom, ...]:

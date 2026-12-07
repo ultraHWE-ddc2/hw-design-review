@@ -29,6 +29,7 @@ import math
 import re
 from typing import Mapping
 
+from ..bom import parse_value
 from ..capability import Capability
 from ..config import natural_key, refdes_prefix
 from ..evidence import EvidenceKind
@@ -56,6 +57,25 @@ def parse_ohms(text: str) -> float | None:
     """'10kR', '10kO', '33R', '2.2Ohm', '0mR', '240KO' -> ohms. None for anything else."""
     match = _OHMS.match(text.strip())
     return _finite(float(match.group(1)) * _OHM_SCALE[match.group(2)]) if match else None
+
+
+def parse_resistance(text: str) -> float | None:
+    """The resistance of a resistor from its library text, with or without a unit.
+
+    Used only on parts of a declared resistor class, so a number with no unit
+    ("4.7k", "33", "4k7") is a resistance (round 13, item f). The number is
+    read by the value parser the BOM rules use, not by a second, looser one:
+    a unit of another dimension, text left after the value, or anything that
+    parser does not read, is unreadable here. "10kO" and "240KO", an ohm sign
+    written as the letter O, are read by ``parse_ohms``.
+    """
+    ohms = parse_ohms(text)
+    if ohms is not None:
+        return ohms
+    value = parse_value(text, letter_point=True)
+    if value is None or value.number is None or value.unit not in (None, "ohm") or value.unparsed:
+        return None
+    return _finite(float(value.number))
 
 
 def _finite(value: float) -> float | None:
@@ -184,7 +204,7 @@ SERIES_LINK_MAX_OHM = 100.0
 
 class I2cPullUps(Rule):
     rule_id = "R-I2C-001"
-    version = "1.2.0"
+    version = "1.3.0"
     title = "I2C pull-up resistance suits the bus"
     description = (
         "For each declared bus line and each variant, the nets of the line are grouped into segments joined by "
@@ -246,13 +266,13 @@ class I2cPullUps(Rule):
                         continue
                     if ends[0] in on_line and ends[1] in on_line:
                         ohms, quoted = read_parameter(design.components[ref].parameters, RESISTANCE_PARAMETERS,
-                                                      parse_ohms, design.components[ref].parameter_conflicts)
+                                                      parse_resistance, design.components[ref].parameter_conflicts)
                         links.append((ref, ends[0], ends[1], ohms, quoted))
                     elif ends[0] in on_line or ends[1] in on_line:
                         here, rail = (ends[0], ends[1]) if ends[0] in on_line else (ends[1], ends[0])
                         if rail in rails and rails[rail].max_v > 0:  # a rail that can be off still pulls up when on
                             ohms, quoted = read_parameter(design.components[ref].parameters, RESISTANCE_PARAMETERS,
-                                                          parse_ohms, design.components[ref].parameter_conflicts)
+                                                          parse_resistance, design.components[ref].parameter_conflicts)
                             pulls.append((ref, here, rail, ohms, quoted))
                 # A device is a part with more than one pin that is not a resistor; a one-pin part is a test point.
                 all_devices = {net: sorted(((n.refdes, f"{n.refdes}.{n.pin}") for n in design.nets[net].nodes

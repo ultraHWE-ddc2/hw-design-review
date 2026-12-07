@@ -26,6 +26,7 @@
     "FID"
   ],
   "no_value_prefixes": [],
+  "value_metadata_tokens": [],
   "passive_value_prefixes": [
     "R",
     "RN",

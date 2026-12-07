@@ -36,7 +36,14 @@ code from the inputs, so identical inputs give identical results.
 #: structure is stated once, a property stated twice with two values is disputed, and a buck bound is used
 #: in the arithmetic it governs and set aside when it contradicts its record (ruleset 1A-2026-11-30-r9; the
 #: 1B rules are unchanged).
-__version__ = "0.12.0"
+#: 0.13.0: review round 13 (A-82 to A-85) and the three items the reviewer said to build now: the value of a
+#: numeric part is a grammar and any other text is unconsumed unless declared descriptive; a grade letter that
+#: is also a multiplier is read independently on each side; one EDIF property identifier per display name; a
+#: Not Fitted row may carry quantity 0; a resistance without a unit is read on a resistor; the report groups
+#: findings by what they are about; an inductor's thermal conclusion needs a limit reviewed for the
+#: application, and a gate-charge bound needs its gate voltage, drain voltage and drain current to cover the
+#: stage (rulesets 1A-2026-11-30-r10 and 1B-2026-11-30-d4).
+__version__ = "0.13.0"
 
 #: Schema identifier every typed design file must declare.
 SCHEMA_DESIGN = "hwreview.design/1"

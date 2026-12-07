@@ -36,6 +36,11 @@
   },
   "policy": {
     "_note": "No derating policy was supplied. These are placeholders so the check can run; replace them with the approved policy.",
+    "inductance_drop_max_pct": {
+      "value": 30,
+      "basis": "assumption",
+      "source": "placeholder: the largest fall in inductance the design accepts at its worst-case peak current"
+    },
     "mlcc_voltage_ratio_max": {
       "value": 0.8,
       "basis": "assumption",

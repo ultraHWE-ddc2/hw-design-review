@@ -1,6 +1,6 @@
 # Frozen 1A rule list
 
-Superseding baseline `1A-2026-11-30-r9`. History: kickoff freeze
+Superseding baseline `1A-2026-11-30-r10`. History: kickoff freeze
 `1A-2026-11-16`; revised to `1A-2026-11-22` after review round 3 (A-26 to
 A-40); to `1A-2026-11-22-r2` after round 4 (A-41 to A-44 and the deviation
 rulings); to `1A-2026-11-22-r3` after round 5 (A-45 to A-47 and its rulings);
@@ -16,8 +16,10 @@ parts only ("Fitting state" below); to `1A-2026-11-30-r6` after review round
 `1A-2026-11-30-r7` after review round 10 (A-64 to A-66 and rulings 6 and 7);
 to `1A-2026-11-30-r8` after review round 11 (A-71 to A-73); to
 `1A-2026-11-30-r9` after review round 12 (A-77, A-78, the rulings on points 1
-to 4, and defects of the same patterns found by our own probes). r9 is not
-yet re-reviewed. Changing a rule's logic bumps its version; adding or
+to 4, and defects of the same patterns found by our own probes); to
+`1A-2026-11-30-r10` after review round 13 (A-82, A-83, the rulings on points
+1 to 4, and the reviewer's build-now item e on R-BOM-002). r10 is not yet
+re-reviewed. Changing a rule's logic bumps its version; adding or
 removing a rule, or any revision, gets a new ruleset id. Both are recorded in
 every run manifest. The code is the source of truth:
 `scripts/hwreview/rules/`. `python -I scripts/hwreview_cli.py list-rules`
@@ -32,8 +34,8 @@ prints the live list.
 | R-NAME-001 | 1.2.0 | Possible split nets: same name after normalization in one scope (High); local shadows global (Medium); one standalone digit inserted mid-name (Low). Scope only with hierarchy. An allow-listed pair is exempted (listed in the report), never passed | none | design; net_name_allowlist | per class | none |
 | R-PORT-001 | 1.1.0 | Ports whose net never leaves their own sheet | hierarchy | design | High | Not applicable with no ports; port indeterminate when a part has no sheet |
 | R-BOM-001 | 1.2.0 | Reference designators agree (missing, extra, duplicate) per variant. Under fitting_from_boms a netlist part absent from a BOM passes, with a visible note, only when the full BOM lists it or the schematic marks it not fitted; a part on a variant BOM that the full BOM lacks fails | none | design, BOMs; non_bom_prefixes, fitting_from_boms | High | No BOM; unreadable or truncated BOM rows are indeterminate |
-| R-BOM-002 | 1.0.0 | BOM quantity equals designator count | none | BOMs | Medium | No quantity column, or a non-integer or missing quantity |
-| R-BOM-003 | 1.12.0 | Value agrees: nominal (unit-aware, separated units read anywhere, capital P/N/U prefixes and lower-case units accepted; a letter used as the decimal point is read as a number only on passive_value_prefixes parts, also when written apart (`10 R 5`, `10 k5`), otherwise it is a part name compared as text; a fraction is one token; an unsigned exponent is read on a numeric part class; two numbers written without a prefix or unit compare exactly; digits written with a leading zero are text) plus voltage, power, current, tolerance and dielectric when both sides state them. One-sided attributes, package codes (four digits, or five with a leading zero) and words are shown as a note on the passing subject | component_values | design, BOMs; no_value_prefixes, passive_value_prefixes, value_units | High | Value missing on either side (both missing is skipped only for no_value_prefixes); one side states an attribute twice with different values; designator on several BOM lines; any text after the value that holds a digit, is written only with the characters of a number, multiplier, prefix or unit, and is neither a recognised attribute nor a package code; identical texts that neither side reads as a value; a single capital letter written apart that may be a tolerance grade, when reading it as part of the value and setting it aside give different results; texts differing only in case |
+| R-BOM-002 | 1.1.0 | BOM quantity equals designator count. A row that the BOM's own DNP or Fitted column marks as not fitted may carry quantity 0 (how an ECAD tool writes a variant BOM); its designators stay listed. Quantity 0 never establishes that a row is not fitted | none | BOMs | Medium | No quantity column, or a non-integer or missing quantity |
+| R-BOM-003 | 1.13.0 | Value agrees: nominal (unit-aware, separated units read anywhere, capital P/N/U prefixes and lower-case units accepted; a letter used as the decimal point is read as a number only on passive_value_prefixes parts, also when written apart (`10 R 5`, `10 k5`), otherwise it is a part name compared as text; a fraction is one token; an unsigned exponent is read on a numeric part class; two numbers written without a prefix or unit compare exactly; digits written with a leading zero are text) plus voltage, power, current, tolerance and dielectric when both sides state them. The value of a numeric part is a notation: the nominal value, then recognised attributes. One-sided attributes and text the engineer has declared as descriptive (`value_metadata_tokens`) are shown as a note on the passing subject. The rule's reason states how many subjects had their nominal value compared and how many were compared as part names only | component_values | design, BOMs; no_value_prefixes, passive_value_prefixes, value_units | High | Value missing on either side (both missing is skipped only for no_value_prefixes); one side states an attribute twice with different values; designator on several BOM lines; any text after the value that is not a recognised attribute and is not declared in `value_metadata_tokens` (no text is taken as harmless by its characters, and four digits are not taken as a package code); identical texts that neither side reads as a value; a capital letter written apart that is both a tolerance grade and a multiplier or unit (F, G, K, M), unless every pairing of the two readings of each side agrees; texts differing only in case |
 | R-BOM-004 | 1.2.0 | Footprint agrees (case, spacing and one-sided library prefix ignored) | component_footprints | design, BOMs | High | Footprint missing on either side; designator on several BOM lines |
 | R-BOM-005 | 1.2.0 | Schematic DNP agrees with the BOM of the variant it describes (the full BOM under fitting_from_boms). Only parts the BOM lists are compared | schematic_dnp | design, BOMs; schematic_dnp_variant, schematic_dnp_authority, fitting_from_boms | High | Several BOMs without schematic_dnp_variant; no DNP information. Not applicable when schematic_dnp_authority is "variants_only" with a named approver |
 | R-BOM-006 | 1.0.0 | Every BOM line has an MPN (Medium) and a manufacturer (Low) | none | BOMs | Medium | A BOM with no MPN column is one Medium failure |
@@ -349,3 +351,25 @@ indeterminate (point 1); an unsigned exponent is read on a numeric class
 single-candidate source pin is accepted as reliance on the declaration (point
 5); EDIF identifiers compared without regard to case is provisionally
 accepted, with the EDIF 2 0 0 clause still to be verified (point 6).
+
+## Review round 13 findings, fixed in 1A-2026-11-30-r10
+
+Each was reproduced against the round 13 snapshot before it was changed; tests
+are in class `Round13`. Rows marked "own probe" are gaps of the same pattern
+that our own probes found after the first fix.
+
+| # | Defect | Fix |
+| --- | --- | --- |
+| A-82 | On a resistor, `10` matched `10 milliohm`, `10 x2` written with the multiplication sign, and `10 1000`. The rule decided which leftover text was harmless by its characters: a word with any other letter was a note, and four digits were a package code | R-BOM-003 1.13.0. No text is harmless by its characters. After the nominal value, text is either a recognised attribute (voltage, power, current, tolerance, dielectric), one of the grade letters J, D, C, B (which cannot change a number), or text the engineer has declared as descriptive in `value_metadata_tokens`. Anything else leaves the comparison indeterminate, before the nominal values are compared. The default list is empty, so `10k 0402` is indeterminate until `0402` is declared |
+| A-82, own probe | The declaration itself could hide meaning: `5`, `k5`, `5k`, `x2`, `2Ohm` or a bare `k` were accepted as descriptive, and `10` then matched `10 5` | A text written only with the characters of a number, multiplier, prefix or unit cannot be declared, except a group of four or more digits such as a package code. Declaring `1206` is the engineer's statement that `1206` after a value is a package code on this board |
+| Point 4 | `10 K` matched `10 K`: a grade letter that is also a multiplier was read the same way on both sides because that made them agree | Each side is read both ways, independently, and the result stands only when every pairing gives it. `10 K` against `10 K` is indeterminate: the texts agree, the value is not established |
+| Point 3 | With a part class declared as carrying part names, the larger count of judged subjects read as if nominal values had been checked | The rule's reason states "nominal value compared for N subject(s); part-name text compared for M subject(s), whose nominal values are not compared" on every run |
+| A-83 | Two EDIF properties with one identifier and two display names (`Voltage Rating` 50V, `Other` 25V) were both read, the first kept, no conflict recorded | The reader keeps each property's identifier with its display name. An identifier under two names, or a name under two identifiers, establishes neither property: every name involved is dropped, recorded in `parameter_conflicts` and listed in the capability note. Identical repeats are still one statement |
+| Item e | R-BOM-002 failed on every row an ECAD tool marks Not Fitted, because it writes quantity 0 beside the designator | R-BOM-002 1.1.0, as in the rule table above. A fitted row with quantity 0, a not-fitted row with a wrong non-zero quantity, and quantity 0 in a BOM with no fitting column all still fail |
+
+Astra's round 13 closure of earlier items: A-78 and A-80 closed; A-77, A-53,
+A-64 and A-71 partly closed (remainder A-82); A-55 partly closed (remainder
+A-83); A-79, A-81 and A-76 partly closed (remainders A-84 and A-85, in
+`rules_1B.md`). It found no wrong pass on real data within a rule's scope,
+and ruled that the exit criteria are a gate on the trustworthiness of what 1A
+claims, not a measure of what the tool is useful for.

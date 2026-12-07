@@ -143,6 +143,18 @@ class EdifInstance:
     view: str | None = None  # view identifier the instance refers to, casefolded
     library: str | None = None  # library identifier, casefolded
     properties: dict[str, list[str]] = field(default_factory=dict)  # property name -> values, in file order
+    #: property identifier (casefolded) -> every display name it was written with. One identifier
+    #: under two names, or one name under two identifiers, is not one property (A-83).
+    property_names: dict[str, set[str]] = field(default_factory=dict)
+
+    def ambiguous_properties(self) -> set[str]:
+        """Display names whose identity the file does not establish."""
+        idents: dict[str, set[str]] = {}
+        for ident, names in self.property_names.items():
+            for name in names:
+                idents.setdefault(name, set()).add(ident)
+        return ({name for names in self.property_names.values() if len(names) > 1 for name in names}
+                | {name for name, found in idents.items() if len(found) > 1})
 
     def first(self, name: str) -> str | None:
         """First value of a property, by its real name; None when absent or empty."""
@@ -253,7 +265,9 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
             elif instance is None or not inside("instance"):
                 problem(line_no, "property outside a component instance")
             else:
-                instance.properties.setdefault(_name(match)[1], []).append(match.group("value"))
+                ident, name = _name(match)
+                instance.properties.setdefault(name, []).append(match.group("value"))
+                instance.property_names.setdefault(ident, set()).add(name)
             continue
 
         for kind, pattern in _LEAVES.items():

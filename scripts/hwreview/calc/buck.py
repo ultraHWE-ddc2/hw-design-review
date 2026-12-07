@@ -195,7 +195,7 @@ def ripple_check(ident: str, title: str, parts: list[dict], total_rms: float, fs
                  numbers, basis, "Establish the current in each capacitor from impedance data over frequency, or by measurement.")
 
 
-def rejected_bounds(ctrl: dict, ind: dict, net: dict) -> list[tuple[str, str, str]]:
+def rejected_bounds(ctrl: dict, ind: dict, net: dict, intent: dict | None = None) -> list[tuple[str, str, str]]:
     """Guaranteed figures that cannot be relied on as bounds: (record, field, reason).
 
     A figure offered as a guaranteed bound is used only when it is a finite
@@ -227,10 +227,23 @@ def rejected_bounds(ctrl: dict, ind: dict, net: dict) -> list[tuple[str, str, st
     check("inductor", ind, "l_min_over_current_h", lambda v: v <= l_floor * (1 + 1e-9),
           lambda v: f"{v * 1e6:g} uH is above the bottom of the tolerance band at zero current ({l_floor * 1e6:g} uH); "
                     "inductance does not rise with current")
-    sat30 = val(ind["i_sat_30pct_a"])
-    check("inductor", ind, "i_sat_min_over_temperature_a", lambda v: v <= sat30,
-          lambda v: f"{v:g} A is above the typical 25 C current for a 30% drop in inductance ({sat30:g} A); a guaranteed "
-                    "minimum over temperature cannot exceed it")
+    # A saturation current means nothing without the inductance drop it is defined at, and it is
+    # comparable with a typical figure only when that figure uses the same drop: a bound defined
+    # at a 40% drop may properly exceed the typical 30% figure (round 13, point 7).
+    sat_entry = ind.get("i_sat_min_over_temperature_a")
+    if sat_entry is not None:
+        sat_value, drop = number(sat_entry), number(sat_entry, "at_drop_pct")
+        if sat_value is None:
+            out.append(("inductor", "i_sat_min_over_temperature_a", "is not a finite positive number"))
+        elif drop is None or drop >= 100:
+            out.append(("inductor", "i_sat_min_over_temperature_a",
+                        "does not state the inductance drop it is defined at (at_drop_pct)"))
+        else:
+            same = {20.0: "i_sat_20pct_a", 30.0: "i_sat_30pct_a"}.get(drop)
+            if same and sat_value > val(ind[same]):
+                out.append(("inductor", "i_sat_min_over_temperature_a",
+                            f"{sat_value:g} A is above the typical 25 C current for the same {drop:g}% drop "
+                            f"({val(ind[same]):g} A); a guaranteed minimum over temperature cannot exceed it"))
     for name, typical in (("t_delay_isns_max_s", "t_delay_isns_s"), ("ton_min_max_s", "ton_min_s"), ("toff_min_max_s", "toff_min_s")):
         floor = val(ctrl[typical])
         check("controller", ctrl, name, lambda v, floor=floor: v >= floor,
@@ -243,6 +256,27 @@ def rejected_bounds(ctrl: dict, ind: dict, net: dict) -> list[tuple[str, str, st
         elif not all(isinstance(rated.get(k), (int, float)) and not isinstance(rated.get(k), bool) for k in ("at_ambient_c", "rise_c")):
             out.append(("inductor", "i_rms_rated_a", "does not state the ambient temperature and temperature rise it "
                                                      "applies to (at_ambient_c, rise_c)"))
+        elif not (math.isfinite(rated["at_ambient_c"]) and -60 <= rated["at_ambient_c"] <= 200
+                  and math.isfinite(rated["rise_c"]) and 0 < rated["rise_c"] <= 200):
+            out.append(("inductor", "i_rms_rated_a",
+                        f"states an ambient of {rated['at_ambient_c']} C and a rise of {rated['rise_c']} K, which are not "
+                        "physically meaningful conditions (A-84)"))
+    # The RMS limit for this application: a reviewed figure for this board's ambient, mounting and
+    # losses. Only it can carry a thermal conclusion; a datasheet rating cannot (A-84).
+    limit = (intent or {}).get("inductor_rms_limit_a")
+    if limit is not None:
+        usable_rating = number(rated) if rated is not None and not any(n == "i_rms_rated_a" for _r, n, _w in out) else None
+        if number(limit) is None:
+            out.append(("intent", "inductor_rms_limit_a", "is not a finite positive number"))
+        elif not (isinstance(limit.get("reviewed_by"), str) and limit["reviewed_by"].strip()):
+            out.append(("intent", "inductor_rms_limit_a", "does not name the engineer who reviewed it (reviewed_by)"))
+        elif usable_rating is not None and number(limit) > usable_rating:
+            out.append(("intent", "inductor_rms_limit_a",
+                        f"{number(limit):g} A is above the part's rated RMS current ({usable_rating:g} A)"))
+        elif usable_rating is None and number(limit) > val(ind["i_heat_a"]):
+            out.append(("intent", "inductor_rms_limit_a",
+                        f"{number(limit):g} A is above the typical heat-rating current ({val(ind['i_heat_a']):g} A) and no "
+                        "rated RMS current with its conditions is on record to support it"))
     bounds = ctrl.get("fsw_bounds_hz")
     if bounds is not None:
         lo, mid, hi = (number(bounds, k) for k in ("min", "typ", "max"))
@@ -281,11 +315,12 @@ def review(p: dict) -> list[Check]:
     checks: list[Check] = []
 
     # ---------------------------------------------------------------- guaranteed figures that cannot be bounds
-    rejected = rejected_bounds(ctrl, ind, net)
+    rejected = rejected_bounds(ctrl, ind, net, intent)
     if rejected:
         # Set aside, so that every check below falls back to what it does without the figure.
         ctrl = {k: v for k, v in ctrl.items() if ("controller", k) not in {(r, f) for r, f, _why in rejected}}
         ind = {k: v for k, v in ind.items() if ("inductor", k) not in {(r, f) for r, f, _why in rejected}}
+        intent = {k: v for k, v in intent.items() if ("intent", k) not in {(r, f) for r, f, _why in rejected}}
         checks.append(Check(
             "R-1", "Guaranteed figures in the part records", CANNOT,
             f"{len(rejected)} figure(s) offered as guaranteed bounds contradict the same record or lack their conditions, "
@@ -405,34 +440,57 @@ def review(p: dict) -> list[Check]:
     # Against typical figures it is a screening comparison with a fifth to spare, never OK.
     sat_min = val(sat_bound) if sat_bound else None
     rms_rated = val(heat_bound) if heat_bound else None
-    breaks_bound = (sat_min is not None and i_peak_load > sat_min) or (rms_rated is not None and i_rms > rms_rated)
+    # A saturation current is the current at which the inductance has fallen by a stated share.
+    # It is the right figure for this design only when that share is one the design permits: a
+    # bound defined at a 99% drop is a large number and no protection (round 13, I-2 ruling).
+    drop_policy = pol.get("inductance_drop_max_pct")
+    sat_drop_permitted = bool(sat_bound and drop_policy and sat_bound["at_drop_pct"] <= val(drop_policy))
+    sat_drop_text = ("" if not sat_bound or sat_drop_permitted else
+                     (f" The saturation bound is defined at a {sat_bound['at_drop_pct']:g}% drop in inductance, more than the "
+                      f"{val(drop_policy):g}% this design's policy permits." if drop_policy else
+                      " The policy states no permitted drop in inductance (inductance_drop_max_pct), so the saturation bound's "
+                      f"{sat_bound['at_drop_pct']:g}% definition cannot be accepted."))
+    # A datasheet RMS rating holds for its own ambient, temperature rise and test mounting. It can
+    # show a FINDING (the current is above it) but cannot show that this board is within limits.
+    # That needs a limit an engineer has reviewed for this application (A-84).
+    limit_entry = intent.get("inductor_rms_limit_a")
+    rms_limit = val(limit_entry) if limit_entry else None
+    breaks_bound = ((sat_min is not None and i_peak_load > sat_min) or (rms_rated is not None and i_rms > rms_rated)
+                    or (rms_limit is not None and i_rms > rms_limit))
     if i_peak_load > sat30 or i_rms > heat or breaks_bound:
         l2_verdict = FINDING
-    elif sat_min is not None and rms_rated is not None:
-        l2_verdict = capped(OK, ripple_bounded)
+    elif sat_min is not None and rms_limit is not None:
+        l2_verdict = capped(OK, ripple_bounded, sat_drop_permitted)
     else:
-        l2_verdict = VERIFY  # typical figures, whatever the margin: a comparison, not a bound
+        l2_verdict = VERIFY  # typical figures or a datasheet rating, whatever the margin: a comparison, not a bound
     bound_text = ((f" Guaranteed: saturation {sat_min:g} A over temperature" if sat_min is not None else "")
                   + (f"; rated RMS {rms_rated:g} A at {heat_bound.get('at_ambient_c', '?')} C ambient, "
                      f"{heat_bound.get('rise_c', '?')} K rise" if rms_rated is not None else "")
-                  + ("." if sat_min is not None or rms_rated is not None else ""))
+                  + (f"; RMS limit for this application {rms_limit:g} A, reviewed by {limit_entry['reviewed_by']}"
+                     if rms_limit is not None else "")
+                  + ("." if sat_min is not None or rms_rated is not None or rms_limit is not None else ""))
     checks.append(Check(
         "L-2", "Inductor current at full load", l2_verdict,
         f"Peak {i_peak_load:.1f} A against {sat20:g} A saturation (20% drop, typical); RMS {i_rms:.1f} A against a {heat:g} A "
         f"heat rating (typical)." + bound_text
-        + ("" if sat_min is not None and rms_rated is not None else
+        + ("" if sat_min is not None and rms_limit is not None else
            " The saturation and heat figures are typical values at 25 C"
            + ("" if sat_min is not None else "; a guaranteed saturation current over temperature is not on record")
-           + ("" if rms_rated is not None else "; a rated RMS current with its ambient and rise conditions is not on record")
+           + ("" if rms_limit is not None else
+              "; no RMS current limit reviewed for this application is on record (a datasheet rating holds for its own "
+              "ambient, rise and mounting, not for this board)")
            + ", so this is a comparison, not a guaranteed margin.")
+        + sat_drop_text
         + ("" if ripple_bounded else " " + (ESTIMATED if not fsw_guaranteed else RIPPLE_ESTIMATED)),
         [("Peak current at full load, worst ripple", f"{i_peak_load:.1f} A ({i_peak_load / sat20:.0%} of typical saturation current"
           + (f"; {i_peak_load / sat_min:.0%} of the guaranteed bound" if sat_min else "") + ")"),
          ("RMS current", f"{i_rms:.1f} A ({i_rms / heat:.0%} of typical heat rating"
-          + (f"; {i_rms / rms_rated:.0%} of the rated RMS current" if rms_rated else "") + ")"),
+          + (f"; {i_rms / rms_rated:.0%} of the rated RMS current" if rms_rated else "")
+          + (f"; {i_rms / rms_limit:.0%} of the limit for this application" if rms_limit else "") + ")"),
          ("Copper loss at maximum DCR, 25 C", f"{p_dcr:.2f} W")],
         ["Ipeak = Iout + dI / 2; Irms = sqrt(Iout^2 + dI^2 / 12)", ind["i_sat_20pct_a"]["source"], ind["i_heat_a"]["source"]]
-        + ([sat_bound["source"]] if sat_bound else []) + ([heat_bound["source"]] if heat_bound else []),
+        + ([sat_bound["source"]] if sat_bound else []) + ([heat_bound["source"]] if heat_bound else [])
+        + ([limit_entry["source"]] if limit_entry else []),
     ))
 
     # ---------------------------------------------------------------- current limit against load and saturation
@@ -459,7 +517,7 @@ def review(p: dict) -> list[Check]:
     # maximum delay in the part records, and a lower bound on inductance over the current
     # excursion; without them the verdict is at best VERIFY.
     guaranteed = (ind.get("i_sat_min_over_temperature_a") and ctrl.get("t_delay_isns_max_s")
-                  and ind.get("l_min_over_current_h"))
+                  and ind.get("l_min_over_current_h") and sat_drop_permitted)
     if guaranteed:
         # The inductance that sets the overshoot must be a lower bound over the current excursion,
         # not the tolerance band at zero current.
@@ -472,7 +530,7 @@ def review(p: dict) -> list[Check]:
     checks.append(Check(
         "I-2", "Inductor saturation against the current limit", verdict,
         f"With the threshold at its maximum the inductor can reach {worst_peak:.1f} A before the controller reacts. "
-        f"Its inductance has dropped 20% at {sat20:g} A and 30% at {sat30:g} A (25 C).",
+        f"Its inductance has dropped 20% at {sat20:g} A and 30% at {sat30:g} A (25 C)." + sat_drop_text,
         [("Worst-case peak (maximum threshold plus delay overshoot)" if guaranteed
           else "Peak at the maximum threshold plus delay overshoot (an estimate: the delay and inductance on "
                "record are not bounds)", f"{worst_peak:.1f} A"),
@@ -610,14 +668,28 @@ def review(p: dict) -> list[Check]:
         [("Drain-source stress, steady state", f"{ratio_vds:.0%} of rating"), ("Room for ringing", f"{vds - vin_max:g} V")],
         [fet["vds_max_v"]["source"], "Limit used: placeholder policy value, to be replaced"],
     ))
-    i_gate = 2 * fet["qg_c"]["max"] * f_hi
+    qg_max = fet["qg_c"].get("max")
+    qg_usable = isinstance(qg_max, (int, float)) and not isinstance(qg_max, bool) and math.isfinite(qg_max) and qg_max > 0
+    i_gate = 2 * qg_max * f_hi if qg_usable else float("nan")
     # Gate charge rises with gate voltage, so a Qg figure bounds the drive current only when it was
     # taken at a gate voltage at or above the highest the drive can reach: the VCC regulator's
     # maximum, or the bias rail when VCCX is powered. A populated condition field is not enough;
     # its value is compared with the drive (A-81).
+    # The same holds for the drain voltage and the drain current the charge was taken at: the
+    # Miller charge grows with the voltage switched, and the plateau with the current. So the
+    # maximum on record bounds this stage only when all three conditions are on record and each
+    # is at or above what the stage applies (A-85). Temperature is not on record and not judged.
     drive_max = vccx if vccx else ctrl["vcc_v"]["max"]
     qg_vgs = fet["qg_c"].get("at_vgs_v")
-    qg_applicable = qg_vgs is not None and qg_vgs >= drive_max
+    qg_gaps: list[str] = [] if qg_usable else ["the maximum gate charge on record is not a finite positive number"]
+    for key, need, what, unit in (("at_vgs_v", drive_max, "gate voltage", "V"), ("at_vds_v", vin_max, "drain voltage", "V"),
+                                  ("at_id_a", i_peak_load, "drain current", "A")):
+        have = fet["qg_c"].get(key)
+        if not (isinstance(have, (int, float)) and not isinstance(have, bool) and math.isfinite(have)):
+            qg_gaps.append(f"the {what} it was taken at is not on record")
+        elif have < need:
+            qg_gaps.append(f"it was taken at a {what} of {have:g} {unit}, below the {need:g} {unit} of this stage")
+    qg_applicable = not qg_gaps
     checks.append(Check(
         "Q-2", "Gate-drive current",
         capped(OK if i_gate <= 0.8 * val(ctrl["ivcc_max_a"]) else VERIFY, fsw_guaranteed, qg_applicable),
@@ -625,13 +697,15 @@ def review(p: dict) -> list[Check]:
         f"{val(ctrl['ivcc_max_a']) * 1e3:.0f} mA."
         + ("" if fsw_guaranteed else " The frequency is an estimate.")
         + ("" if qg_applicable else
-           (" The gate charge is on record without the gate voltage it applies to." if qg_vgs is None else
-            f" The gate charge is specified at {qg_vgs:g} V, below the {drive_max:g} V the drive can reach, so it is not an "
-            "upper bound for this drive."))
+           " The gate-charge maximum is not established as an upper bound for this stage: " + "; ".join(qg_gaps) + ".")
         + (" With VCCX powered, this current comes from the bias rail instead." if vccx else ""),
         [("Gate current, from the figures on record", f"{i_gate * 1e3:.0f} mA"),
-         ("Highest gate-drive voltage", f"{drive_max:g} V" + (f"; Qg specified at {qg_vgs:g} V" if qg_vgs is not None else ""))],
-        ["Igate = 2 x Qg x fsw", fet["qg_c"]["source"], ctrl["ivcc_max_a"]["source"],
+         ("Highest gate-drive voltage", f"{drive_max:g} V" + (f"; Qg specified at {qg_vgs:g} V" if qg_vgs is not None else "")),
+         ("Conditions the gate charge must cover", f"{drive_max:g} V gate, {vin_max:g} V drain, {i_peak_load:.1f} A drain current")],
+        ["Igate = 2 x Qg x fsw, with the maximum gate charge on record",
+         "The maximum bounds this stage when it was taken at a gate voltage, drain voltage and drain current each at or "
+         "above the stage's; its change with temperature is not on record and not judged",
+         fet["qg_c"]["source"], ctrl["ivcc_max_a"]["source"],
          ctrl["vcc_v"]["source"] if not vccx else net["vccx_rail_v"]["source"]],
     ))
     rds = fet["rds_on_4v5_ohm"]["max"]

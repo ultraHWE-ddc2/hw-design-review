@@ -42,7 +42,7 @@ F-7) and code review rounds 6 and 7 (findings A-48 to A-52, plus F-8 to F-10
 from a sweep of the drive analysis) define this scope. The first run on a real
 Altium export added F-11 and F-12, and fitting read from BOMs that list
 fitted parts only. The rule list is the
-superseding baseline `1A-2026-11-30-r9` (review rounds 9 to 12: A-53 to A-57, A-64 to A-66, A-71 to A-73, A-77, A-78);
+superseding baseline `1A-2026-11-30-r10` (review rounds 9 to 13: A-53 to A-57, A-64 to A-66, A-71 to A-73, A-77, A-78, A-82, A-83);
 `references/rules_1A.md` gives its history back to the kickoff freeze
 `1A-2026-11-16`.
 
@@ -178,6 +178,12 @@ Every entry must name something in the design, or the run stops (exit 3).
   of another dimension fails. Give every prefix you add to
   `passive_value_prefixes` a quantity here (`"Y": "Hz"`), or a value written
   without its unit cannot be compared.
+- `value_metadata_tokens` (default none): single words that are descriptive
+  in the value field of a numeric part on this board, such as a package code
+  (`0402`) or a mark (`AEC-Q200`). Any other text after a value leaves the
+  value comparison undecided. Text written only with the characters of a
+  number, multiplier, prefix or unit cannot be declared, apart from a group of
+  four or more digits.
 - `non_driving_prefixes` (default C, TP): part classes that can never source
   a signal. Only these support a definite "input with no source" failure; a
   passive pin of any other part may drive, and leaves the net indeterminate
@@ -393,8 +399,8 @@ python -I scripts/hwreview_cli.py calc-buck --stage stage.json --parts parts_lib
 
 ## 1A exit criteria (from the proposal)
 
-1A is accepted only when, for the superseding frozen baseline `1A-2026-11-30-r9`
-(the kickoff freeze `1A-2026-11-16` was revised twelve times to correct
+1A is accepted only when, for the superseding frozen baseline `1A-2026-11-30-r10`
+(the kickoff freeze `1A-2026-11-16` was revised thirteen times to correct
 reviewed defects; every rule version change is recorded):
 
 1. the parser reconciles with an independent ECAD connectivity report;
@@ -404,21 +410,26 @@ reviewed defects; every rule version change is recorded):
 5. fix closure follows the lifecycle rule above;
 6. the coverage matrix is populated.
 
-Status: review rounds 4 to 6 accepted criteria 4, 5 and 6. Review round 12
-(on `1A-2026-11-30-r8`) closed A-72 and A-73, did **not** accept criteria 1, 2
-or 3, and raised A-77 (value comparison) and A-78 (EDIF references) against
-the frozen rules. Those, the rulings on points 1 to 4 and further defects of
-the same patterns found by our own probes are fixed in `1A-2026-11-30-r9` and
-await re-review. Criterion 1 also needs a reconciliation of exports taken
-from one saved project state, kept with the raw files, their hashes and an
-explanation of any discrepancy, and the EDIF 2 0 0 clause on identifier case
-is still to be verified. Reliance on layer 1 passes is **not lifted**: the
-tool runs as an evidence-gathering pilot whose results are checked
-independently. Layers 2 and 3 are exploratory. Read each layer's own outcome
-in the report's "Outcome by layer" table, not the run's single label. The
-improvement the reviewer ranks first for recovering coverage safely is
-authoritative, reusable pin-role data per library part. The reviewer has
-stated its minimum form (exact library identity, explicit roles, a complete
-pin inventory, supply dependencies, evidence, engineering sign-off); it is
-not built.
+Status: review rounds 4 to 6 accepted criteria 4, 5 and 6. Review round 13
+(on `1A-2026-11-30-r9`) closed A-78, did **not** accept criteria 1, 2 or 3,
+and raised A-82 (value comparison) and A-83 (EDIF property identity) against
+the frozen rules. Those, its rulings on points 1 to 4 and its build-now item
+on R-BOM-002 are in `1A-2026-11-30-r10` and await re-review. Criterion 1 also
+needs a reconciliation of raw exports taken from one saved project state,
+kept with their hashes and an explanation of any discrepancy; readers that
+accept the layout directives a real export carries; and the EDIF 2 0 0 clause
+on identifier case. Reliance on layer 1 passes is **not lifted**: the tool
+runs as an evidence-gathering pilot whose results are checked independently.
+Layers 2 and 3 are exploratory. Read each layer's own outcome in the report's
+"Outcome by layer" table, not the run's single label.
+
+What two real boards showed, and what the reviewer ruled from it: the design
+errors that were real were pin-function and pin-limit errors, which no rule
+looks for. A pass from this tool means its consistency checks passed. It does
+not establish correct pin functions, safe pin voltages or the intended
+option selection. The work the reviewer ranks first, each to be reviewed as a
+proposal before it is built, is: readers that accept layout directives in raw
+exports; reviewed pin records carrying role, function and limits; a check of
+pin and supply limits against declared rails; a pin-function check; and a
+rule for pins on no net. None of these is built.
 

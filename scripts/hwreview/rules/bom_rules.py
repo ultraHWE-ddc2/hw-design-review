@@ -101,9 +101,13 @@ class RefdesAgreement(Rule):
 
 class QuantityMatches(Rule):
     rule_id = "R-BOM-002"
-    version = "1.0.0"
+    version = "1.1.0"
     title = "BOM quantity matches the designator count"
-    description = "A line whose quantity differs from its number of designators was usually edited by hand."
+    description = (
+        "A line whose quantity differs from its number of designators was usually edited by hand. A row that the "
+        "BOM's own DNP or Fitted column marks as not fitted may carry quantity 0: that is how an ECAD tool writes a "
+        "variant BOM, and it is consistent. Quantity 0 never establishes that a row is not fitted."
+    )
     severity = Severity.MEDIUM
     evidence_kinds = frozenset({EvidenceKind.BOM})
 
@@ -126,6 +130,13 @@ class QuantityMatches(Rule):
                     )
                     continue
                 ev.evaluated.add(subject)
+                if (line.quantity == 0 and line.refdes and line.dnp is True
+                        and (bom.has_column("dnp") or bom.has_column("fitted"))):
+                    # Stated not fitted by the BOM's own column, with nothing to buy: consistent.
+                    # The designators stay listed, so identity and variant checks still see them.
+                    ev.note(subject, f"BOM {v} row {line.row}: quantity 0 on a row the BOM marks not fitted "
+                                     f"({len(line.refdes)} designator(s)); consistent")
+                    continue
                 if line.quantity != len(line.refdes):
                     ev.fail(
                         subject,
@@ -207,7 +218,7 @@ class _AttributeAgreement(Rule):
 
 class ValueAgreement(_AttributeAgreement):
     rule_id = "R-BOM-003"
-    version = "1.12.0"
+    version = "1.13.0"
     title = "Component value agrees between netlist and BOM"
     description = (
         "Nominal values are compared numerically when both parse (4k7 = 4.7 kOhm = 4700), unit-aware, with "
@@ -230,15 +241,17 @@ class ValueAgreement(_AttributeAgreement):
         "form written apart (10 R 5, 10 k5) is read as one value; a fraction (1/2) is one token, read as a power "
         "rating or left unread; numeric text left after the value (a short bare number, k5, 1/2, 2Ohm) makes the "
         "comparison indeterminate before any nominal comparison, and so does any other text after the value that "
-        "holds a digit and is not a recognised attribute or a package code (four digits, or five with a leading "
-        "zero); an unsigned exponent (1E3) is read on a numeric part class; a single capital letter written apart "
-        "after the value that may be a tolerance grade (F, G, J, K, M, D, C, B) is read both ways, and the "
-        "comparison is indeterminate when the two readings differ."
+        "is not a recognised attribute and is not declared as descriptive in value_metadata_tokens (no text is "
+        "taken as harmless by its characters, and four digits are not taken as a package code); an unsigned "
+        "exponent (1E3) is read on a numeric part class; a capital letter written apart after the value that is "
+        "both a tolerance grade and a multiplier or unit (F, G, K, M) is read both ways on each side "
+        "independently, and the comparison is indeterminate unless every pairing agrees. The rule's reason says "
+        "how many subjects had their nominal value compared and how many were compared as part names only."
     )
     severity = Severity.HIGH
     required_capabilities = frozenset({Capability.COMPONENT_VALUES})
     evidence_kinds = frozenset({EvidenceKind.NETLIST, EvidenceKind.BOM})
-    config_keys = ("no_value_prefixes", "passive_value_prefixes", "value_units")
+    config_keys = ("no_value_prefixes", "passive_value_prefixes", "value_units", "value_metadata_tokens")
     bom_column = "value"
     attribute = "value"
     exempt_prefixes_key = "no_value_prefixes"
@@ -249,18 +262,26 @@ class ValueAgreement(_AttributeAgreement):
         letter_point = refdes_prefix(ref) in config.passive_value_prefixes
         expected = config.value_units.get(refdes_prefix(ref)) if letter_point else None
         return compare_values(design_value, bom_value, ("netlist", "BOM"), letter_point, identifier=not letter_point,
-                              expected_unit=expected, unit_required=letter_point)
+                              expected_unit=expected, unit_required=letter_point,
+                              metadata_tokens=config.value_metadata_tokens)
 
     def evaluate(self, inputs: ReviewInputs) -> RuleEvaluation:
         ev = super().evaluate(inputs)
+        # Coverage by the question answered (round 13, point 3): a part compared as a part name
+        # has had its text compared, not its nominal value.
+        numeric = sum(1 for s in ev.evaluated if refdes_prefix(s.rsplit(":", 1)[-1]) in inputs.config.passive_value_prefixes)
+        named = len(ev.evaluated) - numeric
+        coverage = (f"nominal value compared for {numeric} subject(s); part-name text compared for {named} subject(s), "
+                    "whose nominal values are not compared") if ev.evaluated else ""
         # Identical text that is not a value, on a part class declared numeric, is undecided (round
         # 12, point 1). On a board whose value field holds part numbers that is every resistor and
         # capacitor, and the remedy is a declaration, so the rule says which one.
         unread = sum(1 for r in ev.results if "but neither is read as a value" in r.message)
-        if unread and not ev.reason:
-            ev.reason = (f"{unread} subject(s) carry the same text on both sides that is not read as a value. If the value "
-                         "field of those part classes holds a part number on this board, declare it by taking the class "
-                         "out of passive_value_prefixes; the texts are then compared as part names")
+        hint = (f"{unread} subject(s) carry the same text on both sides that is not read as a value. If the value "
+                "field of those part classes holds a part number on this board, declare it by taking the class "
+                "out of passive_value_prefixes; the texts are then compared as part names") if unread else ""
+        if not ev.reason:
+            ev.reason = ". ".join(part for part in (coverage, hint) if part)
         return ev
 
 

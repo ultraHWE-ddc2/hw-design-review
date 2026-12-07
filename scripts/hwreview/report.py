@@ -162,7 +162,8 @@ def _declarations(decl: Mapping[str, Any], add) -> None:
         f"{', '.join(decl.get('non_bom_prefixes', []))}; unconnected pins ignored on "
         f"{', '.join(decl.get('ignore_unconnected_prefixes', []))}; never a signal source "
         f"{', '.join(decl.get('non_driving_prefixes', []))}; value quantities "
-        f"{', '.join(f'{k} in {v}' for k, v in (decl.get('value_units') or {}).items())}.")
+        f"{', '.join(f'{k} in {v}' for k, v in (decl.get('value_units') or {}).items())}; text declared as "
+        f"descriptive in a value field {', '.join(decl.get('value_metadata_tokens', [])) or 'none'}.")
     add("")
 
 
@@ -198,6 +199,27 @@ def layer_outcomes(result: ReviewResult) -> list[dict[str, Any]]:
                               or (r.outcome is Outcome.INDETERMINATE and not r.evaluated and not r.results)),
         })
     return out
+
+
+#: What each rule's findings are about, in the order a reader should meet them: what may be
+#: wrong with the circuit first, then what may be built wrongly, then the state of the data. A
+#: long list of one low-consequence kind must not bury the rest (round 13, item g). Every
+#: finding is still listed, under its group; nothing is demoted or hidden.
+FINDING_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Electrical and connectivity", ("R-VAL-001", "R-CONN-001", "R-CONN-002", "R-CONN-003", "R-PORT-001", "R-NAME-001",
+                                     "R-DER-001", "R-I2C-001")),
+    ("Assembly and variants", ("R-VAR-001", "R-VAR-002", "R-VAR-003", "R-BOM-001", "R-BOM-002", "R-BOM-003",
+                               "R-BOM-004", "R-BOM-005")),
+    ("Data quality", ("R-BOM-006",)),
+)
+
+
+def grouped_findings(findings: list) -> list[tuple[str, list]]:
+    """Findings by group, in report order; rules no group names come last under "Other"."""
+    named = {rule for _title, rules in FINDING_GROUPS for rule in rules}
+    groups = [(title, [f for f in findings if f.rule_id in rules]) for title, rules in FINDING_GROUPS]
+    groups.append(("Other", [f for f in findings if f.rule_id not in named]))
+    return [(title, items) for title, items in groups if items]
 
 
 def to_markdown(result: ReviewResult) -> str:
@@ -287,14 +309,29 @@ def to_markdown(result: ReviewResult) -> str:
     add(f"## Open findings ({len(blocking)})")
     add("")
     if blocking:
-        add("| ID | Severity | Rule | Finding | Evidence | Lifecycle |")
-        add("| --- | --- | --- | --- | --- | --- |")
-        for f in blocking:
-            ev = "; ".join(f"{e['source']} {e['location']}: {e['claim']}" for e in f.evidence)
-            add(f"| {f.finding_id} | {f.severity.value} | {f.rule_id} | {_cell(f.message)} | {_cell(ev)} | {f.lifecycle.value} |")
+        groups = grouped_findings(blocking)
+        add("Grouped by what the findings are about; within a group, most severe first. Every finding is listed.")
+        add("")
+        add("| Group | Findings | By rule |")
+        add("| --- | --- | --- |")
+        for title, items in groups:
+            by_rule: dict[str, int] = {}
+            for f in items:
+                by_rule[f.rule_id] = by_rule.get(f.rule_id, 0) + 1
+            add(f"| {title} | {len(items)} | {', '.join(f'{rule} {count}' for rule, count in sorted(by_rule.items()))} |")
+        add("")
+        for title, items in groups:
+            add(f"### {title} ({len(items)})")
+            add("")
+            add("| ID | Severity | Rule | Finding | Evidence | Lifecycle |")
+            add("| --- | --- | --- | --- | --- | --- |")
+            for f in items:
+                ev = "; ".join(f"{e['source']} {e['location']}: {e['claim']}" for e in f.evidence)
+                add(f"| {f.finding_id} | {f.severity.value} | {f.rule_id} | {_cell(f.message)} | {_cell(ev)} | {f.lifecycle.value} |")
+            add("")
     else:
         add("None.")
-    add("")
+        add("")
 
     add(f"## Accepted findings ({len(accepted)})")
     add("")

@@ -214,6 +214,10 @@ class ReviewConfig:
     #: The physical quantity of the value of each numeric part class, by prefix. An omitted unit
     #: is read as this one, and an explicit unit of another dimension is a mismatch (A-64).
     value_units: Mapping[str, str] = field(default_factory=lambda: dict(DEFAULT_VALUE_UNITS))
+    #: Texts the engineer declares as descriptive in the value field of a numeric part (a package
+    #: code such as "0402", a mark such as "AEC-Q200"), casefolded. Any other text after a value
+    #: leaves the value comparison undecided (A-82).
+    value_metadata_tokens: frozenset[str] = frozenset()
     #: Parts that can never source a signal. A passive pin of any other part gives no direction
     #: and may drive; it cannot prove "no source".
     non_driving_prefixes: frozenset[str] = frozenset({"C", "TP"})
@@ -253,6 +257,7 @@ class ReviewConfig:
             "passive_value_prefixes": sorted(self.passive_value_prefixes),
             "capacitor_prefixes": sorted(self.capacitor_prefixes),
             "value_units": dict(sorted(self.value_units.items())),
+            "value_metadata_tokens": sorted(self.value_metadata_tokens),
             "non_driving_prefixes": sorted(self.non_driving_prefixes),
             "supply_nets": sorted((s.to_dict() for s in self.supply_nets), key=lambda d: d["net"]),
             "declared_sources": sorted((s.to_dict() for s in self.declared_sources),
@@ -292,6 +297,12 @@ def _digest(data: Any) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+#: Text written only with what a value is written with: digits, signs, multipliers, prefixes, units.
+_NOTATION_ONLY = re.compile(r"^[\d.,+\-*/xX\u00d7\u00f7():@%eEpnu\u00b5\u03bcmkKMGPNURr\u03a9\u2126OoHhSsZzFfVvAaWw]+$")
+#: A group of four or more digits: what a package code looks like. The one notation-only text
+#: an engineer may declare as descriptive.
+_DIGIT_GROUP = re.compile(r"^\d{4,}$")
+
 _KNOWN_KEYS = {
     "resistor_prefixes",
     "connector_prefixes",
@@ -301,6 +312,7 @@ _KNOWN_KEYS = {
     "passive_value_prefixes",
     "capacitor_prefixes",
     "value_units",
+    "value_metadata_tokens",
     "non_driving_prefixes",
     "rail_voltages",
     "derating_policy",
@@ -345,6 +357,18 @@ def config_from_dict(data: Any, source: str = "inline") -> ReviewConfig:
                 "no_value_prefixes", "passive_value_prefixes", "capacitor_prefixes", "non_driving_prefixes"):
         if key in data:
             kwargs[key] = frozenset(_str_list(data[key], key, upper=True))
+    if "value_metadata_tokens" in data:
+        tokens = _str_list(data["value_metadata_tokens"], "value_metadata_tokens")
+        if any(" " in t or "\t" in t for t in tokens):
+            raise ConfigError("value_metadata_tokens must be single words: a value field is read word by word")
+        numeric = [t for t in tokens if _NOTATION_ONLY.fullmatch(t) and not _DIGIT_GROUP.fullmatch(t)]
+        if numeric:
+            # A declaration must not be a way to hide what the notation means: "5", "k5", "5k",
+            # "x2", "2Ohm" or a bare prefix or unit can each change the value they follow.
+            raise ConfigError(f"value_metadata_tokens cannot hold text written only with the characters of a number, "
+                              f"multiplier, prefix or unit ({', '.join(numeric)}); only a group of four or more digits, "
+                              "such as a package code, may be declared from that set")
+        kwargs["value_metadata_tokens"] = frozenset(t.casefold() for t in tokens)
     if "supply_nets" in data:
         kwargs["supply_nets"] = _supply_nets(data["supply_nets"])
     if "declared_sources" in data:
