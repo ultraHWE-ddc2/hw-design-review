@@ -116,6 +116,10 @@ _PROPERTY_PLAIN = _rx(rf'^\(Property\s+(?P<bare>{_ID})\s+\(String\s+"(?P<value>.
 _PROPERTY_RENAMED = _rx(rf'^\(Property\s+\(rename\s+(?P<id>{_ID})\s+"(?P<label>.*?)"\)\s+\(String\s+"(?P<value>.*)"\s*\)\)$')
 
 
+#: Net properties that are layout directives, by identifier (casefolded): what each is.
+_NET_DIRECTIVES = {"classname": "class", "rule": "rule"}
+
+
 class EdifError(ValueError):
     """The file is not an Altium EDIF-for-PCB netlist this reader can read in full."""
 
@@ -170,6 +174,9 @@ class EdifNetlist:
     pins: dict[str, tuple[str, ...]] = field(default_factory=dict)
     #: (net name, ((designator, pin), ...), line of the net).
     nets: list[tuple[str, tuple[tuple[str, str], ...], int]] = field(default_factory=list)
+    #: Layout directives on nets: (net name, "class" or "rule", text, line). They carry no
+    #: connectivity; they are kept so that a run can say they were read and not evaluated.
+    net_directives: list[tuple[str, str, str, int]] = field(default_factory=list)
 
     def entries(self) -> list[tuple[int, str, str, str]]:
         """(line, designator, pin, net) for every pin on a net."""
@@ -217,6 +224,8 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
     instance: EdifInstance | None = None
     net_nodes: list[tuple[str, str, int]] | None = None
     net_joined = 0  # Joined blocks seen in the net being read
+    net_name: str | None = None  # display name of the net being read
+    net_directives: list[tuple[str, str, str, int]] = []
     design_blocks = 0
     design_cell: str | None = None
     design_library: str | None = None
@@ -262,6 +271,17 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
             match = _PROPERTY_PLAIN.match(line) or _PROPERTY_RENAMED.match(line)
             if match is None:
                 problem(line_no, f"property line not in the expected form: {line[:80]!r}")
+            elif inside("net") and net_nodes is not None:
+                # A layout directive on a net: the ECAD tool writes a net class and layout rules
+                # as properties after the net's Joined block. Only those two, only there. Any
+                # other property in a net is refused: nothing is skipped because it is unknown.
+                ident, name = _name(match)
+                if not net_joined:
+                    problem(line_no, f"net property {name!r} before the net's Joined block")
+                elif ident not in _NET_DIRECTIVES:
+                    problem(line_no, f"net property {name!r} is not one this reader knows (ClassName, Rule)")
+                else:
+                    net_directives.append((net_name or "", _NET_DIRECTIVES[ident], match.group("value"), line_no))
             elif instance is None or not inside("instance"):
                 problem(line_no, "property outside a component instance")
             else:
@@ -392,6 +412,7 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
             ident, name = _name(match)
             net_nodes = []
             net_joined = 0
+            net_name = name
             if not inside("cell", "view", "contents"):
                 problem(line_no, "net outside a sheet's contents")
             elif ident in net_idents:
@@ -430,6 +451,7 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
                             f"connectivity ({sheets[0].name!r}); the file is inconsistent or not a flat netlist")
 
     result = EdifNetlist(source)
+    result.net_directives = net_directives
     cell_of: dict[str, EdifCell] = {}  # instance identifier -> its library cell
     for ident, inst in instances.items():
         found = libraries.get(inst.library or "", {}).get(inst.cell or "")

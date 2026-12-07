@@ -25,6 +25,7 @@ from ..config import ReviewConfig
 from ..design import Design
 from ..evidence import Evidence, EvidenceKind
 from ..independent import ConnectivityReport
+from ..pinrecords import PinRecordSet
 from ..outcomes import Outcome, Severity, SubjectNote, SubjectResult
 
 
@@ -34,6 +35,8 @@ class ReviewInputs:
     boms: tuple[Bom, ...]
     connectivity: ConnectivityReport | None
     config: ReviewConfig
+    #: Reviewed pin records, when the run was given any (``pinrecords``). None: no records.
+    pin_records: PinRecordSet | None = None
 
 
 @dataclass

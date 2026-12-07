@@ -26,6 +26,7 @@ import tempfile
 import unittest
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -80,6 +81,14 @@ from hwreview.parsers.altium import (  # noqa: E402
 from hwreview.rules import RULES, RULES_1A, RULES_1B, RULESET_ID, RULESET_RUN_ID, rule_by_id  # noqa: E402
 from hwreview.rules.base import ReviewInputs, Rule, RuleEvaluation, bom_file_evidence  # noqa: E402
 from hwreview.rules.naming import _digit_inserted_mid, normalize_net_leaf  # noqa: E402
+from hwreview.pinrecords import (  # noqa: E402
+    PinRecordError,
+    PinRecordSet,
+    content_digest,
+    load_pin_records,
+    parse_record,
+    pin_numbers_digest,
+)
 from hwreview.report import FINDING_GROUPS, grouped_findings  # noqa: E402
 from hwreview.rules.ratings import VOLTAGE_PARAMETERS, parse_ohms, parse_resistance, parse_volts, read_parameter  # noqa: E402
 
@@ -1862,7 +1871,7 @@ class CommandLine(Base):
         markdown = (first / "report.md").read_text(encoding="utf-8")
         self.assertIn("Design capabilities", markdown)
         self.assertIn("## Exempted by configuration (0)", markdown)
-        self.assertEqual(r1["manifest"]["tool_version"], "0.13.0")
+        self.assertEqual(r1["manifest"]["tool_version"], "0.14.0")
         self.assertEqual(r1["manifest"]["code_sha256"], code_sha256())
         self.assertRegex(r1["manifest"]["code_sha256"], r"^[0-9a-f]{64}$")
         self.assertIn("## Declarations this result rests on", markdown)
@@ -1958,7 +1967,7 @@ class CommandLine(Base):
     def test_list_rules_and_check_coverage(self):
         code, out, _ = self._run(["list-rules"])
         self.assertEqual(code, 0)
-        self.assertEqual(sum(1 for line in out.splitlines() if line.startswith("R-")), 17)
+        self.assertEqual(sum(1 for line in out.splitlines() if line.startswith("R-")), 20)
         code, out, _ = self._run(["check-coverage"])
         self.assertEqual(code, 0, out)
 
@@ -2679,9 +2688,10 @@ class Ratings(Base):
                           "i2c_buses 'SENSOR' names net 'MISSING', which is not in the design"])
 
     def test_rule_lists_and_run_identifier(self):
-        self.assertEqual([(r.rule_id, r.version) for r in RULES_1B], [("R-DER-001", "1.0.0"), ("R-I2C-001", "1.3.0")])
+        self.assertEqual([(r.rule_id, r.version) for r in RULES_1B], [("R-DER-001", "1.0.0"), ("R-I2C-001", "1.3.0"),
+                                                                 ("R-PIN-001", "0.1.0"), ("R-LIM-001", "0.1.0"), ("R-CONN-004", "0.2.0")])
         self.assertEqual(RULES, RULES_1A + RULES_1B)
-        self.assertEqual(RULESET_RUN_ID, f"{RULESET_ID}+1B-2026-11-30-d4")
+        self.assertEqual(RULESET_RUN_ID, f"{RULESET_ID}+1B-2026-11-30-d5")
 
     def test_part_parameters_come_from_the_edif_export_and_are_cross_checked(self):
         netlist = self.ws.root / "KINDS.NET"
@@ -3448,10 +3458,11 @@ class Round10(Base):
         report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
         layer1, layer2 = report["layers"]
         self.assertTrue(layer1["layer"].startswith("Layer 1") and layer2["layer"].startswith("Layer 2"))
-        self.assertEqual((layer1["rules"], layer2["rules"]), (15, 2))
+        self.assertEqual((layer1["rules"], layer2["rules"]), (15, 5))
         self.assertEqual(layer1["label"], "INCOMPLETE")   # R-PORT-001 is unsupported for Altium
         self.assertEqual(layer1["not_run"], ["R-BOM-005", "R-PORT-001"])
-        self.assertEqual(layer2["not_run"], ["R-DER-001", "R-I2C-001"])  # the draft layer never colours layer 1's row
+        self.assertEqual(layer2["not_run"],  # the draft layer never colours layer 1's row
+                         ["R-CONN-004", "R-DER-001", "R-I2C-001", "R-LIM-001", "R-PIN-001"])
         self.assertGreater(layer1["subjects_judged"], 0)
         self.assertEqual(layer2["subjects_judged"], 0)
         markdown = (run_dir / "report.md").read_text(encoding="utf-8")
@@ -4362,6 +4373,498 @@ class Round13(Base):
         self.assertIn("above the typical 25 C current for the same 30% drop",
                       dict(same_drop["R-1"].numbers)["inductor.i_sat_min_over_temperature_a"])
         self.assertEqual(self._buck()["I-2"].verdict, buck.OK)  # positive control: 30 A at a 30% drop
+
+
+# --------------------------------------------------------------------------- pin records and the rules that use them
+
+
+class PinChecks(Base):
+    """Reviewed pin records, R-PIN-001, R-LIM-001, R-CONN-004, and layout directives in raw exports."""
+
+    LIB = {"Library Name": "Power.IntLib", "Library Reference": "LDO3V3"}
+
+    @staticmethod
+    def _evidence(**more) -> dict:
+        return dict({"document": "LDO3V3 datasheet", "revision": "C", "sha256": "0" * 64, "page": "4", "section": "6.1",
+                     "basis": "quoted"}, **more)
+
+    def _pin(self, number, name, role, connection="must_connect", **more) -> dict:
+        return dict({"number": number, "name": name, "role": role, "connection": connection, "evidence": self._evidence()}, **more)
+
+    @staticmethod
+    def _limit(kind, low, high, reference="2", when="always", duration="continuous") -> dict:
+        return {"kind": kind, "min_v": low, "max_v": high, "reference": reference, "applies_when": when, "duration": duration}
+
+    def _record(self, pins, library=LIB, footprint="SOT-23-5", mpn=("TI", "TLV1117", "SOT-23-5"), sign=True, change=None) -> dict:
+        doc = {"schema": "hwreview.pinrecord/1",
+               "identity": {"library_name": library["Library Name"], "library_reference": library["Library Reference"],
+                            "footprint": footprint, "pin_numbers_digest": pin_numbers_digest(p["number"] for p in pins)},
+               "applies_to": [{"manufacturer": mpn[0], "mpn": mpn[1], "package": mpn[2]}], "pins": pins}
+        if change:
+            change(doc)
+        if sign:
+            doc["sign_off"] = {"reviewed_by": "test engineer", "reviewed_on": "2026-12-07", "revision": 1,
+                               "content_sha256": content_digest(doc)}
+        return doc
+
+    def _ldo(self, sign=True, change=None, vin_limits=None, en=None) -> dict:
+        """The record of the test regulator U1: VIN, GND, VOUT, EN."""
+        vin = vin_limits if vin_limits is not None else [self._limit("absolute_maximum", -0.3, 40)]
+        return self._record([self._pin("1", "VIN", "supply_input", limits=vin), self._pin("2", "GND", "ground"),
+                             self._pin("3", "VOUT", "supply_output"),
+                             en or self._pin("4", "EN", "signal_input", limits=[self._limit("absolute_maximum", -0.3, 40)])],
+                            sign=sign, change=change)
+
+    def _design(self) -> dict:
+        d = pilot_design()
+        component(d, "U1")["parameters"] = dict(self.LIB)
+        return d
+
+    def _inputs(self, design=None, records=(), config=None, inventory="design", bom_rows=None, tag=""):
+        d = design or self._design()
+        inputs = build_inputs(self.ws, d, bom_rows=bom_rows, config=config or rated_config(), tag=tag)
+        pins = ({c["refdes"]: tuple(p["number"] for p in c["pins"]) for c in d["components"]} if inventory == "design" else inventory)
+        record_set = None if records is None else PinRecordSet(tuple(parse_record(doc, name) for name, doc in records))
+        return replace(inputs, connectivity=replace(inputs.connectivity, pins=pins), pin_records=record_set)
+
+    def _match(self, **kwargs):
+        inputs = self._inputs(**kwargs)
+        return inputs.pin_records.match(inputs.design, inputs.boms, inputs.connectivity.pins, inputs.config.passive_value_prefixes)
+
+    # ------------------------------------------------------------------ the record
+
+    def test_a_record_applies_only_on_a_full_match(self):
+        ldo = [("ldo.json", self._ldo())]
+        matched = self._match(records=ldo)
+        self.assertEqual(matched["U1"].record.source, "ldo.json")
+        self.assertTrue(matched["U1"].record.signed)
+        self.assertIn("does not give the part's library name", matched["U2"].reason)  # no identity: no record
+        # Each part of the identity decides on its own.
+        d = self._design()
+        component(d, "U1")["parameters"]["Library Reference"] = "LDO5V0"
+        self.assertEqual(self._match(design=d, records=ldo, tag="a")["U1"].reason, "no record for this library part")
+        d = self._design()
+        component(d, "U1")["footprint"] = "SOT-89"
+        self.assertIn("footprint is 'SOT-89', the record is for 'SOT-23-5'", self._match(design=d, records=ldo, tag="b")["U1"].reason)
+        d = self._design()
+        inventory = {c["refdes"]: tuple(p["number"] for p in c["pins"]) for c in d["components"]}
+        five = self._match(records=ldo, inventory=dict(inventory, U1=("1", "2", "3", "4", "5")), tag="c")["U1"]
+        self.assertIn("pin numbers are not the ones the record was written for", five.reason)
+        self.assertIn("complete pin list is not established", self._match(records=ldo, inventory=None, tag="d")["U1"].reason)
+        rows = [r for r in pilot_bom_rows() if r[0] != "U1"] + [["U1", "1", "LDO3V3", "SOT-23-5", "Other", "OTHER-LDO", ""]]
+        other = self._match(records=ldo, bom_rows=rows, tag="e")["U1"]
+        self.assertIn("part number other-ldo is not one the record applies to", other.reason)
+        d = self._design()
+        component(d, "U1")["parameter_conflicts"] = ["Library Reference"]
+        self.assertIn("the exports dispute 'Library Reference'", self._match(design=d, records=ldo, tag="f")["U1"].reason)
+        # A BOM that leaves the part number blank: the netlist's value names the part, on a class that is not numeric.
+        blank = [r for r in pilot_bom_rows() if r[0] != "U1"] + [["U1", "1", "LDO3V3", "SOT-23-5", "", "", ""]]
+        self.assertIn("part number ldo3v3 is not one the record applies to", self._match(records=ldo, bom_rows=blank, tag="h")["U1"].reason)
+        by_value = [("ldo.json", self._ldo(change=lambda doc: doc["applies_to"].append({"manufacturer": "TI", "mpn": "LDO3V3", "package": "SOT-23-5"})))]
+        self.assertIsNotNone(self._match(records=by_value, bom_rows=blank, tag="i")["U1"].record)
+        twice = self._match(records=ldo + [("ldo_copy.json", self._ldo())], tag="g")["U1"]
+        self.assertIn("2 records match this part", twice.reason)
+        self.assertIsNone(twice.record)
+
+    def test_a_record_is_complete_evidenced_and_signed_or_it_is_refused_or_a_draft(self):
+        def refused(change, message):
+            with self.assertRaises(PinRecordError) as caught:
+                parse_record(self._ldo(change=change), "bad.json")
+            self.assertIn(message, str(caught.exception))
+
+        refused(lambda doc: doc["pins"].pop(), "a record must list every pin")  # three pins under the digest of four
+        refused(lambda doc: doc["pins"][0].update(role="power"), "pins[0].role must be one of")
+        refused(lambda doc: doc["pins"][0].update(connection="optional"), "pins[0].connection must be one of")
+        refused(lambda doc: doc["pins"][0]["limits"][0].update(reference="9"), "a limit refers to pin 9, which the record does not list")
+        refused(lambda doc: doc["pins"][0]["limits"][0].update(min_v=50), "min_v is above max_v")
+        refused(lambda doc: doc["pins"][0]["limits"][0].update(max_v=float("inf")), "must be finite numbers or null")
+        refused(lambda doc: doc["pins"][0].update(evidence={"document": "x"}), "must name the document and its revision")
+        refused(lambda doc: doc["pins"][0].update(evidence=self._evidence(basis="derived")), "a derived entry must give its reasoning")
+        refused(lambda doc: doc["pins"][0].update(connection="state_dependent"), "needs its condition in words")
+        refused(lambda doc: doc.update(applies_to=[]), "applies_to must list at least one manufacturer part number")
+        refused(lambda doc: doc.update(extra=1), "unknown keys ['extra']")
+        # A sign-off covers the content it was given for. Changed afterwards, the record is a draft.
+        signed = self._ldo()
+        self.assertTrue(parse_record(signed, "ok.json").signed)
+        signed["pins"][3]["role"] = "analog"
+        changed = parse_record(signed, "changed.json")
+        self.assertFalse(changed.signed)
+        self.assertEqual(changed.status, "DRAFT, not signed")
+        self.assertFalse(parse_record(self._ldo(sign=False), "draft.json").signed)
+        # From a directory: one bad file refuses the set, naming the file.
+        folder = self.ws.root / "records"
+        folder.mkdir()
+        (folder / "ldo.json").write_text(json.dumps(self._ldo()), encoding="utf-8")
+        self.assertEqual(len(load_pin_records(folder).records), 1)
+        (folder / "broken.json").write_text(json.dumps(self._ldo(change=lambda doc: doc["pins"].pop())), encoding="utf-8")
+        with self.assertRaises(PinRecordError) as caught:
+            load_pin_records(folder)
+        self.assertIn("broken.json", str(caught.exception))
+
+    # ------------------------------------------------------------------ R-PIN-001
+
+    def test_pin_function_checks_what_the_record_requires(self):
+        ldo = [("ldo.json", self._ldo())]
+        clean = run_one("R-PIN-001", self._inputs(records=ldo))
+        self.assertEqual(clean.outcome, Outcome.PASS)
+        self.assertEqual(clean.evaluated, {"refdes:U1:pin:1", "refdes:U1:pin:2"})
+        self.assertIn("1 of 16 part(s) have a pin record; parts without a record are not covered", clean.reason)
+        # A supply input on a net declared at 0 V contradicts the record: a failure.
+        d = self._design()
+        move_node(d, "U1.1", "GND")
+        wrong_supply = run_one("R-PIN-001", self._inputs(design=d, records=ldo, tag="a"))
+        self.assertEqual(failed_subjects(wrong_supply), {"refdes:U1:pin:1"})
+        self.assertIn("U1.1 (VIN) is a supply input, and net GND is declared at 0 to 0 V", wrong_supply.failures[0].message)
+        self.assertIn(EvidenceKind.DATASHEET, {e.kind for e in wrong_supply.failures[0].evidence})
+        self.assertIn("LDO3V3 datasheet, rev C, page 4, 6.1", wrong_supply.failures[0].evidence[1].claim)
+        # On a net declared neither way it contradicts nothing: undecided, with the declaration that settles it.
+        # (On the first real board this was a supply pin behind a filter, reported as a failure.)
+        d = self._design()
+        move_node(d, "U1.1", "RESET_N")
+        unknown = run_one("R-PIN-001", self._inputs(design=d, records=ldo, tag="a2"))
+        self.assertEqual(failed_subjects(unknown), set())
+        self.assertIn("is a supply input on net RESET_N, which is not in supply_nets and has no declared voltage",
+                      next(r.message for r in unknown.indeterminates if r.subject == "refdes:U1:pin:1"))
+        # A ground pin on a rail.
+        d = self._design()
+        move_node(d, "U1.2", "+3V3")
+        wrong_ground = run_one("R-PIN-001", self._inputs(design=d, records=ldo, tag="b"))
+        self.assertEqual(failed_subjects(wrong_ground), {"refdes:U1:pin:2"})
+        self.assertIn("is a ground pin, and net +3V3 is declared at 3.2 to 3.4 V, not at 0 V", wrong_ground.failures[0].message)
+        # A pin the datasheet says must not be connected.
+        forbidden = [("ldo.json", self._ldo(en=self._pin("4", "NC", "no_internal_connection", "must_not_connect")))]
+        connected = run_one("R-PIN-001", self._inputs(records=forbidden, tag="c"))
+        self.assertEqual(failed_subjects(connected), {"refdes:U1:pin:4"})
+        self.assertIn("U1.4 (NC) must not be connected, and it is on net /pwr/EN with R5.2, R6.2", connected.failures[0].message)
+        # Where the library type and the record disagree, it is said, not silently overridden.
+        timing = [("ldo.json", self._ldo(en=self._pin("4", "TIMER", "analog", needs_external_source=False)))]
+        noted = run_one("R-PIN-001", self._inputs(records=timing, tag="d"))
+        note = next(n.message for n in noted.notes if n.subject == "refdes:U1:pin:4")
+        self.assertIn("the library types this pin as an input; the record says analog, and that it needs no external source", note)
+        analog = [("ldo.json", self._ldo(en=self._pin("4", "UVLO", "analog")))]  # analog, but it does need its divider
+        self.assertEqual([n for n in run_one("R-PIN-001", self._inputs(records=analog, tag="d2")).notes], [])
+        # Nothing is concluded without the declarations or without records.
+        undeclared = dict(PILOT_CONFIG, supply_nets=[])
+        self.assertIn("refdes:U1:pin:1", indeterminate_subjects(run_one("R-PIN-001", self._inputs(records=ldo, config=undeclared, tag="e"))))
+        none = run_one("R-PIN-001", self._inputs(records=None, tag="f"))
+        self.assertEqual(none.outcome, Outcome.INDETERMINATE)
+        self.assertIn("no pin records were given", none.reason)
+
+    def test_a_draft_record_cannot_pass_and_can_still_find(self):
+        draft = [("ldo.json", self._ldo(sign=False))]
+        clean = run_one("R-PIN-001", self._inputs(records=draft))
+        self.assertEqual(clean.outcome, Outcome.INDETERMINATE)  # the same record, signed, passes
+        self.assertIn("DRAFT record(s) used (ldo.json): the results are exploratory", clean.reason)
+        d = self._design()
+        move_node(d, "U1.1", "GND")
+        found = run_one("R-PIN-001", self._inputs(design=d, records=draft, tag="a"))
+        self.assertEqual(found.outcome, Outcome.FAIL)
+        self.assertIn("DRAFT, not signed", found.failures[0].evidence[1].claim)
+        self.assertIn("also incomplete", found.reason)
+        for rule in ("R-LIM-001", "R-CONN-004"):
+            self.assertNotEqual(run_one(rule, self._inputs(records=draft, tag=rule)).outcome, Outcome.PASS, rule)
+
+    def test_two_terminals_of_one_part_on_one_net_is_a_review_lead(self):
+        fet = {"Library Name": "Discrete.IntLib", "Library Reference": "NFET"}
+
+        def design(gate_net: str) -> dict:
+            d = self._design()
+            add_part(d, "Q1", _pins(("1", "G", "passive"), ("2", "D", "passive"), ("3", "S", "passive")), value="NFET", footprint="SOT-23")
+            component(d, "Q1")["parameters"] = dict(fet)
+            add_net(d, "SW", "Q1.3")
+            next(n for n in d["nets"] if n["name"] == "VIN")["nodes"].append({"refdes": "Q1", "pin": "2"})
+            move_node(d, "Q1.1", gate_net)
+            return d
+
+        record = [("nfet.json", self._record([self._pin("1", "G", "signal_input", terminal="gate"),
+                                              self._pin("2", "D", "passive", terminal="drain"),
+                                              self._pin("3", "S", "passive", terminal="source")],
+                                             library=fet, footprint="SOT-23", mpn=("Onsemi", "NFET-1", "SOT-23")))]
+        rows = pilot_bom_rows() + [["Q1", "1", "NFET", "SOT-23", "Onsemi", "NFET-1", ""]]
+        tied = run_one("R-PIN-001", self._inputs(design=design("SW"), records=record, bom_rows=rows))
+        self.assertEqual(failed_subjects(tied), {"refdes:Q1:terminals:SW"})
+        lead = tied.failures[0]
+        self.assertIs(lead.severity, Severity.LOW)  # never a definite wiring error
+        self.assertIn("review lead: Q1 has its gate and source on the same net (SW). This can be deliberate", lead.message)
+        apart = run_one("R-PIN-001", self._inputs(design=design("GATE"), records=record, bom_rows=rows, tag="a"))
+        self.assertEqual(failed_subjects(apart), set())
+
+    # ------------------------------------------------------------------ R-LIM-001
+
+    def test_pin_limits_against_declared_rails(self):
+        def run(vin_limits, design=None, tag=""):
+            return run_one("R-LIM-001", self._inputs(design=design, records=[("ldo.json", self._ldo(vin_limits=vin_limits))], tag=tag))
+
+        subject = "refdes:U1:pin:1"
+        within = run([self._limit("absolute_maximum", -0.3, 40)])  # VIN is declared at 9 to 36 V
+        self.assertIn(subject, within.evaluated)
+        self.assertEqual(failed_subjects(within), set())
+        self.assertIn("net:/pwr/EN", indeterminate_subjects(within))  # the EN pin's net has no declared voltage
+        self.assertIn("pins with a limit not judged: U1.4", next(r.message for r in within.indeterminates if r.subject == "net:/pwr/EN"))
+        over = run([self._limit("absolute_maximum", -0.3, 30)], tag="a")
+        self.assertEqual(failed_subjects(over), {subject})
+        self.assertIs(over.failures[0].severity, Severity.HIGH)
+        self.assertIn("U1.1 (VIN): net VIN is declared at 9 to 36 V; the datasheet's absolute maximum -0.3 V to 30 V is exceeded",
+                      over.failures[0].message)
+        recommended = run([self._limit("absolute_maximum", -0.3, 40), self._limit("recommended", 2.5, 30)], tag="b")
+        self.assertEqual(failed_subjects(recommended), {subject})
+        self.assertIs(recommended.failures[0].severity, Severity.MEDIUM)
+        self.assertIn("(a recommended limit, inside the absolute maximum)", recommended.failures[0].message)
+        # Found on the first real board: a rail that can be off does not violate a recommended minimum, and a
+        # pin beyond its absolute maximum is reported once, not again against the recommended range.
+        off_rail = run([self._limit("absolute_maximum", -0.3, 40), self._limit("recommended", 12, 38)], tag="b2")  # VIN from 9 V
+        self.assertEqual(failed_subjects(off_rail), set())
+        both = run([self._limit("recommended", 2.5, 28), self._limit("absolute_maximum", -0.3, 30)], tag="b3")
+        self.assertEqual([f.severity for f in both.failures], [Severity.HIGH])
+        under = run([self._limit("absolute_maximum", 10, 40)], tag="c")
+        self.assertIn("is undercut", under.failures[0].message)
+        # What is not judged is said: a limit for a state, a reference that is not at 0 V, a transient limit.
+        state = run([self._limit("absolute_maximum", -0.3, 30, when="EN is high")], tag="d")
+        self.assertIn("applies only when EN is high", next(r.message for r in state.indeterminates if r.subject == subject))
+        d = self._design()
+        move_node(d, "U1.2", "+3V3")
+        floating = run([self._limit("absolute_maximum", -0.3, 30)], design=d, tag="e")
+        self.assertIn("is referred to pin 2, which is not on a net declared at 0 V",
+                      next(r.message for r in floating.indeterminates if r.subject == subject))
+        transient = run([self._limit("absolute_maximum", -0.3, 30, duration="transient")], tag="f")
+        self.assertNotIn(subject, transient.evaluated | failed_subjects(transient) | indeterminate_subjects(transient))
+        cfg = rated_config()
+        del cfg["rail_voltages"]
+        undeclared = run_one("R-LIM-001", self._inputs(records=[("ldo.json", self._ldo())], config=cfg, tag="g"))
+        self.assertEqual(undeclared.outcome, Outcome.INDETERMINATE)
+        self.assertIn("rail_voltages not declared", undeclared.reason)
+
+    def test_an_open_drain_output_is_judged_at_its_pull_up_rail(self):
+        sup = {"Library Name": "Power.IntLib", "Library Reference": "SUPERVISOR"}
+
+        def design(rail: str) -> dict:
+            d = self._design()
+            add_part(d, "U9", _pins(("1", "PG", "open_collector"), ("2", "GND", "power_in"), ("3", "VDD", "power_in")),
+                     value="SUP", footprint="SOT-23")
+            component(d, "U9")["parameters"] = dict(sup)
+            add_part(d, "R9", passive2(), value="10k", footprint="R_0402")
+            add_net(d, "PG_N", "U9.1", "R9.1")
+            for net, node in (("GND", ("U9", "2")), ("+3V3", ("U9", "3")), (rail, ("R9", "2"))):
+                next(n for n in d["nets"] if n["name"] == net)["nodes"].append({"refdes": node[0], "pin": node[1]})
+            return d
+
+        record = [("sup.json", self._record([self._pin("1", "PG", "open_drain_output", limits=[self._limit("absolute_maximum", -0.3, 6.5)]),
+                                             self._pin("2", "GND", "ground"), self._pin("3", "VDD", "supply_input")],
+                                            library=sup, footprint="SOT-23", mpn=("TI", "SUP-1", "SOT-23")))]
+        rows = pilot_bom_rows() + [["U9", "1", "SUP", "SOT-23", "TI", "SUP-1", ""], ["R9", "1", "10k", "R_0402", "Yageo", "RC0402-10K", ""]]
+        high = run_one("R-LIM-001", self._inputs(design=design("VIN"), records=record, bom_rows=rows))
+        self.assertEqual(failed_subjects(high), {"refdes:U9:pin:1"})
+        self.assertIn("net PG_N is pulled up to VIN (up to 36 V) through R9, and the pin sits there when its output is released; "
+                      "the datasheet's absolute maximum -0.3 V to 6.5 V is exceeded", high.failures[0].message)
+        low = run_one("R-LIM-001", self._inputs(design=design("+3V3"), records=record, bom_rows=rows, tag="a"))
+        self.assertIn("refdes:U9:pin:1", low.evaluated)
+        self.assertEqual(failed_subjects(low), set())
+
+    # ------------------------------------------------------------------ R-CONN-004
+
+    def test_pins_on_no_net_are_listed_and_judged_against_the_record(self):
+        mcu = {"Library Name": "MCU.IntLib", "Library Reference": "MCU"}
+
+        def record(connection, **more):
+            pins = [self._pin(str(n), f"P{n}", "bidirectional") for n in range(1, 11)]
+            pins[6] = self._pin("7", "GPIO7", "bidirectional", connection, **more)
+            return [("mcu.json", self._record(pins, library=mcu, footprint="QFN-32", mpn=("Microchip", "MCU-32", "QFN-32")))]
+
+        def design() -> dict:
+            d = self._design()
+            component(d, "U2")["parameters"] = dict(mcu)
+            return d
+
+        # U2 pin 7 is on no net in the test design.
+        bare = run_one("R-CONN-004", self._inputs(records=None))
+        self.assertEqual(indeterminate_subjects(bare), {"refdes:U2"})
+        self.assertIn("U2 (MCU): 1 pin(s) on no net and no pin record to say whether that is allowed", bare.indeterminates[0].message)
+        self.assertTrue(bare.indeterminates[0].message.endswith(": 7"))
+        self.assertIn("refdes:U1", bare.evaluated)
+        self.assertNotIn("refdes:MH1", bare.evaluated)  # a mounting hole is in ignore_unconnected_prefixes
+        allowed = run_one("R-CONN-004", self._inputs(design=design(), records=record("may_be_unused"), tag="a"))
+        self.assertEqual(allowed.outcome, Outcome.PASS)
+        self.assertIn("refdes:U2:pin:7", allowed.evaluated)
+        required = run_one("R-CONN-004", self._inputs(design=design(), records=record("must_connect"), tag="b"))
+        self.assertEqual(failed_subjects(required), {"refdes:U2:pin:7"})
+        self.assertIn("U2.7 (GPIO7) is on no net, and the datasheet requires it to be connected", required.failures[0].message)
+        depends = run_one("R-CONN-004", self._inputs(design=design(), records=record("state_dependent", condition="boot mode is serial"), tag="c"))
+        self.assertIn("depends on: boot mode is serial", depends.indeterminates[0].message)
+        # A part whose pin list is not the record's is not judged by it.
+        d = design()
+        inventory = {c["refdes"]: tuple(p["number"] for p in c["pins"]) for c in d["components"]}
+        extra = run_one("R-CONN-004", self._inputs(design=d, records=record("may_be_unused"), inventory=dict(inventory, U2=inventory["U2"] + ("11",)), tag="d"))
+        self.assertIn("pin numbers are not the ones the record was written for", extra.indeterminates[0].message)
+        self.assertTrue(extra.indeterminates[0].message.endswith(": 7, 11"))
+        # A report that does not list every pin cannot support the rule.
+        csv_only = run_one("R-CONN-004", self._inputs(records=None, inventory=None, tag="e"))
+        self.assertEqual(csv_only.outcome, Outcome.INDETERMINATE)
+        self.assertIn("needs the EDIF export", csv_only.reason)
+
+    def test_an_unwired_part_and_a_two_pin_part_with_one_pin_open_are_findings_without_a_record(self):
+        # Asked for by the design owner after the second board: a capacitor with one pin on no net showed only
+        # as a "not judged" line, and an LED was placed with neither pin wired.
+        def design(*parts) -> dict:
+            d = self._design()
+            for ref, pins, net_pins in parts:
+                add_part(d, ref, pins, value=ref + "-VALUE", footprint="FP")
+                for pin in net_pins:
+                    next(n for n in d["nets"] if n["name"] == "GND")["nodes"].append({"refdes": ref, "pin": pin})
+            return d
+
+        three = _pins(("1", "A", "passive"), ("2", "B", "passive"), ("3", "C", "passive"))
+        run = run_one("R-CONN-004", self._inputs(records=None, design=design(
+            ("C9", passive2(), ("1",)),      # a capacitor with one terminal open
+            ("D9", passive2(), ()),          # an LED with neither pin wired
+            ("J9", passive2(), ("1",)),      # a two-pin connector with one contact unused
+            ("Q9", three, ("1", "2")),       # a three-pin part with one pin open: needs its record
+            ("C8", passive2(), ("1", "2")))))  # positive control
+        self.assertEqual(failed_subjects(run), {"refdes:C9", "refdes:D9"})
+        by_subject = {f.subject: f for f in run.failures}
+        self.assertIn("C9 (C9-VALUE) is a two-pin part with pin 2 on no net: with one terminal open it does nothing",
+                      by_subject["refdes:C9"].message)
+        self.assertIn("D9 (D9-VALUE) is not connected to anything: all 2 of its pins are on no net", by_subject["refdes:D9"].message)
+        self.assertEqual({f.severity for f in run.failures}, {Severity.MEDIUM})
+        self.assertLessEqual({"refdes:J9", "refdes:Q9", "refdes:U2"}, indeterminate_subjects(run))  # still need a record
+        self.assertIn("refdes:C8", run.evaluated)
+        self.assertNotIn("refdes:C8", failed_subjects(run) | indeterminate_subjects(run))
+        # A declared class is left out, as before: a jumper shunt that is on no net by design.
+        cfg = rated_config(ignore_unconnected_prefixes=["MH", "H", "FID", "D"])
+        quiet = run_one("R-CONN-004", self._inputs(records=None, config=cfg, design=design(("D9", passive2(), ())), tag="a"))
+        self.assertNotIn("refdes:D9", failed_subjects(quiet))
+        # Where a record exists it decides, pin by pin.
+        cap = {"Library Name": "Passive.IntLib", "Library Reference": "CAP"}
+        d = design(("C9", passive2(), ("1",)))
+        component(d, "C9")["parameters"] = dict(cap)
+        record = [("cap.json", self._record([self._pin("1", "1", "passive"), self._pin("2", "2", "passive", "may_be_unused")],
+                                            library=cap, footprint="FP", mpn=("Any", "CAP-1", "0402")))]
+        rows = pilot_bom_rows() + [["C9", "1", "100nF", "FP", "Any", "CAP-1", ""]]  # a capacitor's value does not name the part
+        allowed = run_one("R-CONN-004", self._inputs(design=d, records=record, bom_rows=rows, tag="b"))
+        self.assertEqual(failed_subjects(allowed), set())
+        self.assertIn("refdes:C9:pin:2", allowed.evaluated)
+
+    # ------------------------------------------------------------------ through the command line
+
+    def test_a_run_with_pin_records_cites_them_and_says_what_is_a_draft(self):
+        cli = CommandLine("test_list_rules_and_check_coverage")
+        cli.ws = self.ws
+        d = self._design()
+        move_node(d, "U1.1", "GND")
+        design_path = self.ws.write_json("pins_design.json", d)
+        edf = self.ws.root / "pins.EDF"
+        edf.write_bytes(edif_text(d).encode("cp1252"))
+        records = self.ws.root / "pin_records"
+        records.mkdir()
+        (records / "ldo.json").write_text(json.dumps(self._ldo(sign=False)), encoding="utf-8")
+        code, out, err = cli._run(["run", "--design", str(design_path), "--connectivity", str(edf),
+                                   "--bom", f"BASE={self.ws.write_csv('pins_bom.csv', BOM_HEADER, pilot_bom_rows())}",
+                                   "--config", str(self.ws.write_json("pins_cfg.json", rated_config())),
+                                   "--pin-records", str(records), "--allow-untraced", "--out", str(self.ws.root / "runs_p")])
+        self.assertEqual(code, 1, out + err)
+        run_dir = cli._report_dir(out)
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("pin_record:ldo.json", [i["role"] for i in manifest["inputs"]])
+        markdown = (run_dir / "report.md").read_text(encoding="utf-8")
+        self.assertIn("pin records: 1 loaded", markdown)
+        self.assertIn("DRAFT, not signed: ldo.json", markdown)
+        self.assertIn("U1.1 (VIN) is a supply input, and net GND is declared at 0 to 0 V", markdown)
+        (records / "broken.json").write_text("{}", encoding="utf-8")
+        code, _out, err = cli._run(["run", "--design", str(design_path), "--pin-records", str(records), "--allow-untraced",
+                                    "--out", str(self.ws.root / "runs_q")])
+        self.assertNotEqual(code, 0)
+        self.assertIn("broken.json", err)
+
+    # ------------------------------------------------------------------ layout directives in raw exports
+
+    RULE = "Length Constraint [Min Length = 0mm    Max Length = 50mm]"
+
+    def test_layout_directives_in_a_protel_netlist_are_read_and_nothing_else_is(self):
+        plain = parse_protel(protel2_text())
+        block = "{\r\nWIND_ACT\r\n" + self.RULE + "\r\n}\r\n"
+        read = parse_protel(protel2_text() + block + block.replace("Length Constraint", "Matched Net Lengths"))
+        self.assertEqual([(net, rule) for net, rule, _line in read.directives],
+                         [("WIND_ACT", self.RULE), ("WIND_ACT", self.RULE.replace("Length Constraint", "Matched Net Lengths"))])
+        self.assertEqual(read.nets, plain.nets)  # no connectivity in a directive
+        self.assertEqual(read.components, plain.components)
+
+        def refused(text, message):
+            with self.assertRaises(AltiumParseError) as caught:
+                parse_protel(text)
+            self.assertIn(message, str(caught.exception))
+
+        refused(protel2_text() + block.replace("WIND_ACT", "NO_SUCH_NET"), "names net 'NO_SUCH_NET', which the file does not define")
+        refused(protel2_text() + "{\r\nWIND_ACT\r\n" + self.RULE + "\r\nsecond line\r\n}\r\n", "must be exactly four lines")
+        refused(protel2_text() + "{\r\nWIND_ACT\r\n" + self.RULE + "\r\n", "must be exactly four lines")  # never closed
+        refused(protel2_text() + block + "(\r\nLATE\r\nR1-1 Resistor 10 k 0603-1 Passive      \r\n)\r\n",
+                "a component or net block after a layout directive")
+        refused(protel2_text() + "stray\r\n", "unexpected text outside a block")  # an unknown line is still refused
+
+    def test_layout_directives_in_an_edif_net_are_read_and_nothing_else_is(self):
+        lines = edif_text(pilot_design()).splitlines()
+        net = next(k for k, l in enumerate(lines) if l.strip().startswith("(Net I2C_SCL"))
+        joined_end = next(k for k in range(net, len(lines)) if lines[k].strip() == ")")
+        pad = lines[net + 1][:len(lines[net + 1]) - len(lines[net + 1].lstrip())]
+        directives = [pad + '(Property ClassName (String "BUS_A" ))', pad + f'(Property Rule (String "{self.RULE}" ))']
+        read = parse_altium_edif("\n".join(lines[:joined_end + 1] + directives + lines[joined_end + 1:]))
+        self.assertEqual([(n, kind, text) for n, kind, text, _line in read.net_directives],
+                         [("I2C_SCL", "class", "BUS_A"), ("I2C_SCL", "rule", self.RULE)])
+        plain = parse_altium_edif("\n".join(lines))
+        self.assertEqual([(name, nodes) for name, nodes, _l in read.nets], [(name, nodes) for name, nodes, _l in plain.nets])
+        self.assertEqual({k: v.properties for k, v in read.instances.items()}, {k: v.properties for k, v in plain.instances.items()})
+
+        def refused(changed, message):
+            with self.assertRaises(EdifError) as caught:
+                parse_altium_edif("\n".join(changed))
+            self.assertIn(message, str(caught.exception))
+
+        refused(lines[:joined_end + 1] + [pad + '(Property Impedance (String "50" ))'] + lines[joined_end + 1:],
+                "net property 'Impedance' is not one this reader knows")
+        refused(lines[:net + 1] + [directives[0]] + lines[net + 1:], "net property 'ClassName' before the net's Joined block")
+        refused(lines[:joined_end] + [directives[1]] + lines[joined_end:], "property outside a component instance")  # inside Joined
+
+    def test_a_design_file_records_the_directives_and_whether_the_exports_agree(self):
+        netlist = self.ws.root / "KINDS.NET"
+        base_text = protel2_kinds_text()
+        netlist.write_bytes(base_text.encode("cp1252"))
+        plain = derive(netlist, "K", "A")
+        self.assertNotIn("layout_directives", plain["derivation"])  # nothing to record: older design files still verify
+        name = plain["nets"][0]["name"]
+        netlist.write_bytes((base_text + "{\r\n" + name + "\r\n" + self.RULE + "\r\n}\r\n").encode("cp1252"))
+        rows = edif_text(plain).splitlines()
+        net = next(k for k, l in enumerate(rows) if l.strip().startswith("(Net ") and name in l)
+        joined_end = next(k for k in range(net, len(rows)) if rows[k].strip() == ")")
+
+        def edf(file_name: str, rule: str) -> Path:
+            path = self.ws.root / file_name
+            path.write_bytes("\n".join(rows[:joined_end + 1] + [f'(Property ClassName (String "BUS_A" ))', f'(Property Rule (String "{rule}" ))']
+                                       + rows[joined_end + 1:]).encode("cp1252"))
+            return path
+
+        doc = derive(netlist, "K", "A", edif_path=edf("same.EDF", self.RULE))
+        record = doc["derivation"]["layout_directives"]
+        self.assertEqual((record["nets"], record["exports_agree"]), ([name], True))
+        self.assertEqual(record["netlist"], [{"net": name, "rule": self.RULE}])
+        self.assertEqual(doc["nets"], plain["nets"])
+        self.assertEqual(verify_derivation(doc, netlist, None, self.ws.root / "same.EDF"), [])
+        other = derive(netlist, "K", "A", edif_path=edf("other.EDF", "Matched Net Lengths [Tolerance = 5mm]"))
+        self.assertFalse(other["derivation"]["layout_directives"]["exports_agree"])  # not written from one project state
+
+    def test_a_pin_moved_in_an_export_that_carries_directives_is_still_detected(self):
+        d = pilot_design()
+        lines = edif_text(d).splitlines()
+        net = next(k for k, l in enumerate(lines) if l.strip().startswith("(Net I2C_SCL"))
+        joined_end = next(k for k in range(net, len(lines)) if lines[k].strip() == ")")
+        with_directives = lines[:joined_end + 1] + [f'(Property Rule (String "{self.RULE}" ))'] + lines[joined_end + 1:]
+
+        def validate(changed, tag):
+            path = self.ws.root / f"dir{tag}.EDF"
+            path.write_bytes("\n".join(changed).encode("cp1252"))
+            inputs = build_inputs(self.ws, d, tag=tag)
+            return run_one("R-VAL-001", replace(inputs, connectivity=load_connectivity(path, EdifReport.REGEX)))
+
+        self.assertEqual(validate(with_directives, "a").outcome, Outcome.PASS)
+        pin = next(k for k in range(net, joined_end) if "PortRef" in with_directives[k])
+        self.assertEqual(validate(with_directives[:pin] + with_directives[pin + 1:], "b").outcome, Outcome.FAIL)
 
 
 if __name__ == "__main__":

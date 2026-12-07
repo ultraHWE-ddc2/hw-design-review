@@ -178,6 +178,8 @@ Every entry must name something in the design, or the run stops (exit 3).
   of another dimension fails. Give every prefix you add to
   `passive_value_prefixes` a quantity here (`"Y": "Hz"`), or a value written
   without its unit cannot be compared.
+- Pin records are not configuration: they are given with `--pin-records DIR`, one reviewed JSON file per
+  library part. See "Pin records" in `references/rules_1B.md`.
 - `value_metadata_tokens` (default none): single words that are descriptive
   in the value field of a numeric part on this board, such as a package code
   (`0402`) or a mark (`AEC-Q200`). Any other text after a value leaves the
@@ -425,11 +427,16 @@ Layers 2 and 3 are exploratory. Read each layer's own outcome in the report's
 
 What two real boards showed, and what the reviewer ruled from it: the design
 errors that were real were pin-function and pin-limit errors, which no rule
-looks for. A pass from this tool means its consistency checks passed. It does
-not establish correct pin functions, safe pin voltages or the intended
-option selection. The work the reviewer ranks first, each to be reviewed as a
-proposal before it is built, is: readers that accept layout directives in raw
-exports; reviewed pin records carrying role, function and limits; a check of
-pin and supply limits against declared rails; a pin-function check; and a
-rule for pins on no net. None of these is built.
+looked for. A pass from the consistency rules means those checks passed. It
+does not establish correct pin functions, safe pin voltages or the intended
+option selection.
+
+Built since, as draft rules in layer 2 and **not yet reviewed externally**:
+reviewed pin records (`--pin-records`), R-PIN-001 (each pin on a net its
+datasheet role allows), R-LIM-001 (pin voltage limits against the declared
+rails) and R-CONN-004 (pins on no net); and readers that accept the layout
+directives a real export carries. They judge only parts that have a record,
+say how many do, and cannot pass on a record nobody has signed. See
+`references/rules_1B.md`. Still proposals: the intended option of an option
+group, an off-board pull-up, and a bus switch in an I2C line.
 

@@ -17,7 +17,7 @@ unsupported and the inputs trace to the released baseline.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Iterable
 
@@ -54,7 +54,7 @@ def resolve_fitting(inputs: ReviewInputs) -> ReviewInputs:
     # With or without the declaration: a part a BOM does not list, with nothing to explain it, has
     # unknown fitting in that variant. It is never taken as fitted (A-54).
     boms = mark_unlisted_parts(boms, expected)
-    return ReviewInputs(inputs.design, boms, inputs.connectivity, inputs.config)
+    return replace(inputs, boms=boms)
 
 
 def evaluate_rule(rule: Rule, inputs: ReviewInputs) -> RuleRun:

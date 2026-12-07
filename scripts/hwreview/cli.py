@@ -62,6 +62,7 @@ from .manifest import (
     check_baseline,
 )
 from .parsers.altium import AltiumParseError, derive, verify_derivation
+from .pinrecords import PinRecordError, files_of, load_pin_records
 from .report import ReviewResult, to_json, to_markdown
 from .rules import RULES, RULESET_RUN_ID
 from .rules.base import ReviewInputs
@@ -101,6 +102,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="exploratory run without verified tracing; the label is at best INCOMPLETE and the "
                           "authoritative register is not updated")
     run.add_argument("--config", help="review configuration JSON")
+    run.add_argument("--pin-records", help="directory of reviewed pin records (hwreview.pinrecord/1, one JSON file per "
+                                           "library part); the pin-function, pin-limit and pins-on-no-net rules use them")
     run.add_argument("--coverage", help=f"coverage matrix CSV (default: {DEFAULT_MATRIX.name} shipped with the skill)")
     run.add_argument("--register", help="findings register JSON (created if missing)")
     run.add_argument("--model", help="model that drove this run, if any; recorded in the manifest")
@@ -166,6 +169,7 @@ def cmd_run(args: argparse.Namespace, out=None) -> int:
         if len(set(variants)) != len(variants):
             raise BomError(f"variant names must be unique, got {variants}")
         connectivity = load_connectivity(args.connectivity, config.report_ignore_net_regex) if args.connectivity else None
+        pin_records = load_pin_records(args.pin_records) if args.pin_records else None
         coverage_path = args.coverage or str(DEFAULT_MATRIX)
         coverage = load_coverage(coverage_path)
         problems = validate_coverage(coverage, [r.rule_id for r in RULES])
@@ -178,6 +182,8 @@ def cmd_run(args: argparse.Namespace, out=None) -> int:
                            ("pin_attributes", args.pins), ("config", args.config), ("coverage", coverage_path)):
             if path:
                 inputs.append(InputFile.from_path(role, path))
+        if args.pin_records:
+            inputs += [InputFile.from_path(f"pin_record:{path.name}", path) for path in files_of(args.pin_records)]
         export = ExportRecord.load(args.export_record) if args.export_record else None
         baseline_rec = BaselineRecord.load(args.baseline) if args.baseline else None
         if export is not None:
@@ -209,13 +215,30 @@ def cmd_run(args: argparse.Namespace, out=None) -> int:
                               + "\n  - ".join(declaration_problems))
         register = Register.load(args.register, design.info.name) if args.register else Register(design.info.name)
     except (DesignSchemaError, ConfigError, BomError, ConnectivityReportError, CoverageError, BaselineError,
-            RegisterError, OSError) as exc:
+            RegisterError, PinRecordError, OSError) as exc:
         print(f"hwreview: cannot run (no report written): {exc}", file=sys.stderr)
         return EXIT_BAD_INPUT
 
     run_at = _now()
-    review_inputs = resolve_fitting(ReviewInputs(design, boms, connectivity, config))
+    review_inputs = resolve_fitting(ReviewInputs(design, boms, connectivity, config, pin_records))
     runs = run_rules(review_inputs, RULES)
+    directives = (design.derivation or {}).get("layout_directives")
+    if directives:
+        notes.append(f"layout directives (net classes and layout rules) on {len(directives['nets'])} net(s) were read from "
+                     f"the exports and are not evaluated: {', '.join(directives['nets'][:8])}"
+                     + (" ..." if len(directives["nets"]) > 8 else "")
+                     + ("" if directives.get("exports_agree", True) else
+                        ". The netlist and the EDIF export do not carry the same layout rules, so they were not written "
+                        "from one project state"))
+    if pin_records is not None:
+        matched = pin_records.match(design, review_inputs.boms, connectivity.pins if connectivity is not None else None,
+                                    config.passive_value_prefixes)
+        used = {m.record.source: m.record for m in matched.values() if m.record is not None}
+        drafts = sorted(name for name, record in used.items() if not record.signed)
+        notes.append(f"pin records: {len(pin_records.records)} loaded from {pin_records.directory}; "
+                     f"{sum(1 for m in matched.values() if m.record is not None)} of {len(matched)} part(s) matched "
+                     f"{len(used)} of them" + (f". DRAFT, not signed: {', '.join(drafts)}. Results that rest on a draft record "
+                                               "are exploratory" if drafts else ""))
     for bom in review_inputs.boms:
         if bom.fitting_basis:
             gone = sorted(bom.absent_not_fitted, key=natural_key)

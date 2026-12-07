@@ -70,3 +70,6 @@ C-901,EMI,Conducted and radiated emissions risk by contractual MIL-STD-461 revis
 C-902,EMI,Susceptibility requirements (CS and RS),Later,deferred,,EMC test plan,EMC engineer
 C-111,Netlist,Reset and default state of pins declared as sources in declared_sources (R-CONN-002 treats undeclared bidirectional and tri-state pins as conditional),1B,deferred,,Peer schematic review: reset-state audit against datasheets,Design engineer
 C-112,Variants,Each variant definition in the ECAD tool reconciles with that variant's BOM,Later,deferred,,BOM review against the Altium variant manager,Design engineer
+C-122,Netlist,"Each pin on a net its datasheet role allows (supply inputs, ground pins, pins that must not be connected), for parts with a reviewed pin record",1B,automated,R-PIN-001,,Design engineer
+C-123,Netlist,"Pin voltage limits against the declared rail voltages, and an open-drain output against its pull-up rail, for parts with a reviewed pin record",1B,automated,R-LIM-001,,Design engineer
+C-124,Netlist,"Pins on no net, from the complete pin list of the EDIF export, judged against the pin record where there is one",1B,automated,R-CONN-004,,Design engineer

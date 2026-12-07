@@ -12,6 +12,7 @@ from .base import ReviewInputs, Rule, RuleEvaluation
 from .bom_rules import DnpAgreement, FootprintAgreement, PartNumberPresent, QuantityMatches, RefdesAgreement, ValueAgreement
 from .connectivity import SinglePinNets, UnconnectedPins, UndrivenInputs
 from .naming import NearDuplicateNetNames, OneSidedPorts
+from .pins import PinFunction, PinsOnNoNet, PinVoltageLimits
 from .ratings import CapacitorVoltageDerating, I2cPullUps
 from .validation import ParserConnectivityValidation
 from .variants import DriverLostAfterDnp, OptionGroupFitting, SinglePinAfterDnp
@@ -43,11 +44,15 @@ RULES_1A: tuple[Rule, ...] = (
 
 #: First rules of the second layer: sizing and rating against declared operating conditions.
 #: Draft, not yet reviewed externally. See references/rules_1B.md.
-RULESET_1B_ID = "1B-2026-11-30-d4"
+#: d5 adds the three rules that rest on reviewed pin records (rules/pins.py).
+RULESET_1B_ID = "1B-2026-11-30-d5"
 
 RULES_1B: tuple[Rule, ...] = (
     CapacitorVoltageDerating(),
     I2cPullUps(),
+    PinFunction(),
+    PinVoltageLimits(),
+    PinsOnNoNet(),
 )
 
 #: Everything a run executes, and the identifier written into its manifest.

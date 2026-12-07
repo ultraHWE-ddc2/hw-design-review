@@ -140,3 +140,22 @@ true/false, yes/no, 1/0, x and empty (false).
 
 The full pilot fixture in `scripts/tests/run_tests.py` (`pilot_design()`) is a
 larger worked example.
+
+## Layout directives in the exports
+
+An ECAD tool can write layout directives on a net into both exports: a net
+class and layout rules. `parse-altium` reads them where they appear in a known
+shape and nowhere else:
+
+- Protel netlist: after the last net, blocks of exactly four lines: `{`, a net
+  name the file defines, one line of rule text, `}`.
+- EDIF: inside a `Net` block, after its `Joined` block, properties named
+  `ClassName` or `Rule`.
+
+Anything else is refused, as before. The directives carry no connectivity and
+are not evaluated by any rule. When an export carries any, the design file's
+derivation block gains `layout_directives`: what each export stated, the nets
+concerned, and `exports_agree`, false when the netlist and the EDIF do not
+carry the same rules (they were then not written from one project state). A
+design file made from exports with no directives has no such entry. A run
+lists the nets in its notes.

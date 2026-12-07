@@ -43,7 +43,11 @@ code from the inputs, so identical inputs give identical results.
 #: findings by what they are about; an inductor's thermal conclusion needs a limit reviewed for the
 #: application, and a gate-charge bound needs its gate voltage, drain voltage and drain current to cover the
 #: stage (rulesets 1A-2026-11-30-r10 and 1B-2026-11-30-d4).
-__version__ = "0.13.0"
+#: 0.14.0: reviewed pin records (pinrecords.py) and three draft rules that rest on them: R-PIN-001 (pin
+#: function), R-LIM-001 (pin voltage limits against declared rails) and R-CONN-004 (pins on no net); and
+#: readers that accept layout directives on a net in raw exports. Draft ruleset 1B-2026-11-30-d5; the frozen
+#: rules are unchanged (1A-2026-11-30-r10).
+__version__ = "0.14.0"
 
 #: Schema identifier every typed design file must declare.
 SCHEMA_DESIGN = "hwreview.design/1"

@@ -174,7 +174,7 @@ def layer_outcomes(result: ReviewResult) -> list[dict[str, Any]]:
     layer's rules and findings alone.
     """
     layers = (("Layer 1: consistency (frozen 1A rules)", {r.rule_id for r in RULES_1A}),
-              ("Layer 2: ratings (draft 1B rules, exploratory)", {r.rule_id for r in RULES_1B}))
+              ("Layer 2: ratings and pin checks (draft 1B rules, exploratory)", {r.rule_id for r in RULES_1B}))
     traced = result.manifest.baseline.traced
     out: list[dict[str, Any]] = []
     for name, ids in layers:
@@ -206,8 +206,8 @@ def layer_outcomes(result: ReviewResult) -> list[dict[str, Any]]:
 #: long list of one low-consequence kind must not bury the rest (round 13, item g). Every
 #: finding is still listed, under its group; nothing is demoted or hidden.
 FINDING_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("Electrical and connectivity", ("R-VAL-001", "R-CONN-001", "R-CONN-002", "R-CONN-003", "R-PORT-001", "R-NAME-001",
-                                     "R-DER-001", "R-I2C-001")),
+    ("Electrical and connectivity", ("R-VAL-001", "R-CONN-001", "R-CONN-002", "R-CONN-003", "R-CONN-004", "R-PORT-001",
+                                     "R-NAME-001", "R-PIN-001", "R-LIM-001", "R-DER-001", "R-I2C-001")),
     ("Assembly and variants", ("R-VAR-001", "R-VAR-002", "R-VAR-003", "R-BOM-001", "R-BOM-002", "R-BOM-003",
                                "R-BOM-004", "R-BOM-005")),
     ("Data quality", ("R-BOM-006",)),

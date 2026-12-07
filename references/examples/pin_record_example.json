@@ -1,0 +1,121 @@
+{
+  "schema": "hwreview.pinrecord/1",
+  "_comment": "An example pin record. The part is invented. A real record is written from the datasheet, pin by pin, and signed by the engineer who checked it.",
+  "identity": {
+    "library_name": "Example.IntLib",
+    "library_reference": "LDO-EXAMPLE",
+    "footprint": "SOT-23-5",
+    "pin_numbers_digest": "b5584a1464119498204d2bffb86944984de652acb277cb0d2a6810944ee13350"
+  },
+  "applies_to": [
+    {
+      "manufacturer": "Example Semiconductor",
+      "mpn": "LDO-EXAMPLE-33",
+      "package": "SOT-23-5"
+    }
+  ],
+  "pins": [
+    {
+      "number": "1",
+      "name": "VIN",
+      "role": "supply_input",
+      "connection": "must_connect",
+      "limits": [
+        {
+          "kind": "absolute_maximum",
+          "min_v": -0.3,
+          "max_v": 40,
+          "reference": "2",
+          "applies_when": "always",
+          "duration": "continuous"
+        },
+        {
+          "kind": "recommended",
+          "min_v": 2.5,
+          "max_v": 36,
+          "reference": "2",
+          "applies_when": "always",
+          "duration": "continuous"
+        }
+      ],
+      "evidence": {
+        "document": "Example LDO datasheet",
+        "revision": "C",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "page": "4",
+        "section": "6.1 absolute maximum ratings",
+        "basis": "quoted"
+      }
+    },
+    {
+      "number": "2",
+      "name": "GND",
+      "role": "ground",
+      "connection": "must_connect",
+      "evidence": {
+        "document": "Example LDO datasheet",
+        "revision": "C",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "page": "4",
+        "section": "5 pin functions",
+        "basis": "quoted"
+      }
+    },
+    {
+      "number": "3",
+      "name": "VOUT",
+      "role": "supply_output",
+      "connection": "must_connect",
+      "evidence": {
+        "document": "Example LDO datasheet",
+        "revision": "C",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "page": "4",
+        "section": "5 pin functions",
+        "basis": "quoted"
+      }
+    },
+    {
+      "number": "4",
+      "name": "EN",
+      "role": "signal_input",
+      "connection": "must_connect",
+      "limits": [
+        {
+          "kind": "absolute_maximum",
+          "min_v": -0.3,
+          "max_v": 40,
+          "reference": "2",
+          "applies_when": "always",
+          "duration": "continuous"
+        }
+      ],
+      "evidence": {
+        "document": "Example LDO datasheet",
+        "revision": "C",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "page": "4",
+        "section": "6.1 absolute maximum ratings",
+        "basis": "quoted"
+      }
+    },
+    {
+      "number": "5",
+      "name": "NC",
+      "role": "no_internal_connection",
+      "connection": "may_be_unused",
+      "evidence": {
+        "document": "Example LDO datasheet",
+        "revision": "C",
+        "basis": "derived",
+        "reasoning": "the pin table lists the pin as NC and gives no connection requirement"
+      }
+    }
+  ],
+  "sign_off": {
+    "reviewed_by": "A. Engineer",
+    "reviewed_on": "2026-12-07",
+    "revision": 1,
+    "content_sha256": "83d08c4cea5c7ac5d90f16866db5e40e4828b7393161c6fadb8dd55db259b3bb"
+  }
+}

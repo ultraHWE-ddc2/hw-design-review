@@ -1,6 +1,6 @@
 # 1B rule list (draft) and the three layers
 
-Draft `1B-2026-11-30-d4`, revised after review rounds 9, 10 and 13 (A-57 to A-63, A-67 to A-70, and the reviewer's item f on R-I2C-001). Not frozen. Rounds 11 to 13 also changed the buck trial (A-74 to A-76, A-79 to A-81, A-84, A-85). A run
+Draft `1B-2026-11-30-d5`, revised after review rounds 9, 10 and 13 (A-57 to A-63, A-67 to A-70, and the reviewer's item f on R-I2C-001). d5 adds three rules that rest on reviewed pin records (R-PIN-001, R-LIM-001, R-CONN-004), built after two real boards showed that the errors that mattered were pin-function and pin-limit errors. Those three have not been reviewed externally. Not frozen. Rounds 11 to 13 also changed the buck trial (A-74 to A-76, A-79 to A-81, A-84, A-85). A run
 executes the frozen 1A rules and these rules together; its manifest records
 the identifier `<1A ruleset>+<1B ruleset>` and every rule version.
 
@@ -9,7 +9,7 @@ the identifier `<1A ruleset>+<1B ruleset>` and every rule version.
 | Layer | Question | Where it lives | State |
 | --- | --- | --- | --- |
 | 1. Consistency | Do the netlist, the BOMs and the variants agree, and is anything unconnected or undriven? | `rules_1A.md`, rules R-VAL, R-CONN, R-NAME, R-PORT, R-BOM, R-VAR | Frozen baseline, under external review |
-| 2. Ratings against declared conditions | Is each part within its rating where it sits, given the voltages and bus conditions the engineer declares? | This file, rules R-DER, R-I2C | Draft |
+| 2. Ratings and pin checks | Is each part within its rating where it sits, and is each pin on a net its datasheet allows, given what the engineer declares and what the pin records state? | This file, rules R-DER, R-I2C, R-PIN, R-LIM, R-CONN-004 | Draft |
 | 3. Design calculations | Is each circuit sized correctly for its job (ripple, saturation, current limit, loop)? | `scripts/hwreview/calc/`, the parts library | Trial: one topology, outside the rule list |
 
 Layer 1 needs only the exports. Layer 2 also needs declarations of operating
@@ -23,6 +23,112 @@ records, and a description of each circuit's design intent.
 | --- | --- | --- | --- | --- | --- | --- |
 | R-DER-001 | 1.0.0 | For every two-terminal capacitor, the largest voltage the declared rail ranges allow across it, against its rated voltage from the library. Above the rating: High. Above the declared derating limit: Medium | component_parameters | design; rail_voltages, derating_policy, capacitor_prefixes | Medium | rail_voltages or derating_policy not declared; a terminal on a net of undeclared voltage (the net is reported, the capacitor is not judged); rated voltage missing, unreadable or stated twice with different values; not a two-terminal part |
 | R-I2C-001 | 1.3.0 | For each declared bus line and each variant, each segment of the line that holds a device pin: a pull-up must be fitted (High if none, which also catches a device cut off by an unfitted series resistor); the effective pull-up must be at least (Vrail - 0.4 V) / Isink for the declared mode, and at most trise / (0.8473 x Cbus) when the bus capacitance is declared | component_parameters | design, BOMs; i2c_buses, rail_voltages, resistor_prefixes, fitting_from_boms | Medium | i2c_buses or rail_voltages not declared; bus capacitance not declared (the message gives the capacitance the fitted pull-up supports); fitting unknown for a pull-up or a series resistor; resistance missing or unreadable. Not applicable when i2c_buses is declared as [] |
+| R-PIN-001 | 0.1.0 | For every part with a pin record: a supply input on a net declared at 0 V, a ground pin on a net declared above 0 V, and a pin that must not be connected sharing a net, are High failures. Two different terminals of one discrete part on one net are a Low review lead | none | design, pin records; supply_nets, rail_voltages | High | No pin records given; a supply input or ground pin on a net that is not declared either way; any draft record used |
+| R-LIM-001 | 0.1.0 | For every pin with a continuous limit in its record: the declared range of its net against the limit. Beyond an absolute maximum: High. Above a recommended range: Medium. An open-drain output on an undeclared net is judged at the rail its pull-up goes to | none | design, pin records; rail_voltages, resistor_prefixes | High | No pin records given; rail_voltages not declared; a limit that applies only in a state, or is referred to a pin not on a 0 V net; a pin on a net of undeclared voltage (the net is reported); any draft record used |
+| R-CONN-004 | 0.2.0 | Every pin on no net, from the complete pin list in the EDIF export. With a record: a pin that must be connected is a High failure; a pin that may be unused, has no internal connection or must not be connected is in order. Without a record, two cases are Medium failures on the netlist alone: a part with no pin on any net, and a two-pin part that is not a connector with one pin on no net | none | design, EDIF connectivity report, pin records; ignore_unconnected_prefixes, connector_prefixes | High | The connectivity report is not an EDIF export; any other part with a pin on no net and no record (one line per part, naming the pins); a state-dependent pin; any draft record used |
+
+### Pin records
+
+A netlist says which pin is on which net, not what the pin is. A pin record is
+an engineer's reviewed statement, from the datasheet, of each pin's role,
+whether it must be connected, and the voltages it tolerates. One JSON file per
+library part, schema `hwreview.pinrecord/1`, in a directory given with
+`--pin-records`. Example: `references/examples/pin_record_example.json`.
+
+- **Identity.** `library_name`, `library_reference`, `footprint`, and
+  `pin_numbers_digest`: the SHA-256 of the part's pin numbers, one per line,
+  in natural order. The digest detects a record applied to a symbol with other
+  pins. It covers numbers, not names, because the exports give no name for a
+  pin on no net. It does not detect a changed function or limit.
+- **Applicability.** `applies_to` lists manufacturer, part number and package.
+  A record applies to a design part only when library name, library
+  reference, footprint and pin numbers all match and every part number the
+  design gives for the part is listed. The part number comes from the BOMs
+  that list the part; failing that from its library parameters; failing that
+  from its value field, on a part class that is not declared numeric. No
+  match means no record: the part is as it was, and is counted as not covered.
+  Two records that match one part match neither.
+- **Each pin** has a `role` (`supply_input`, `supply_output`, `ground`,
+  `signal_input`, `signal_output`, `open_drain_output`, `bidirectional`,
+  `analog`, `passive`, `no_internal_connection`), a `connection`
+  (`must_connect`, `may_be_unused`, `must_not_connect`, or `state_dependent`
+  with its condition), optionally `needs_external_source` (false for a pin the
+  part drives itself, such as a timing pin), optionally a `terminal` for a
+  discrete part, and `limits`.
+- **A limit** has a `kind` (`absolute_maximum` or `recommended`), `min_v` and
+  `max_v`, the `reference` pin it is measured against, `applies_when`
+  (`always`, or a state in words) and a `duration` (`continuous` or
+  `transient`).
+- **Evidence** per pin: the document, its revision, and where; `basis` is
+  `quoted` or `derived`, and a derived entry gives its reasoning.
+- **A record must list every pin.** One that does not is refused, and one bad
+  record in the directory refuses the run.
+- **Sign-off.** `reviewed_by`, `reviewed_on`, a revision, and the SHA-256 of
+  the record without the sign-off block. A record with no sign-off, or changed
+  after it was signed, is a draft. A rule that used a draft record cannot
+  pass: its findings stand, its outcome is at best indeterminate, and the
+  report names the draft. The sign-off is a statement by a named engineer, of
+  the same standing as `declared_by` in the configuration; it is not a
+  cryptographic signature.
+- **Every finding cites the record:** the datasheet location, and the record's
+  file, digest and status. The digest is in the finding's fingerprint, so a
+  changed record voids an accepted decision that rested on it.
+- **Not built:** supply dependencies of outputs; family templates; records
+  feeding the drive analysis of R-CONN-002 (R-PIN-001 only notes where the
+  library's pin type and the record disagree).
+
+### R-PIN-001 in detail
+
+- A requirement is checked only against a declaration. A net that is not
+  declared either way contradicts nothing: a supply input on such a net is
+  indeterminate, with the declaration that would settle it, not a failure.
+  (On the first real board that case was a supply pin behind a filter.)
+- It does not judge whether the circuit does what was intended, never infers
+  a function from a net name, and never calls a transistor or diode reversed.
+  Two terminals of one part on one net are reported as a review lead, at Low
+  severity, with the words "this can be deliberate".
+- A pin on no net is left to R-CONN-004.
+- Where the library types a pin as an input and the record says the part
+  drives it itself, the rule notes that a "no source" finding from R-CONN-002
+  on that net may be a false alarm. R-CONN-002 itself is unchanged.
+
+### R-LIM-001 in detail
+
+- **Direct case.** The pin's net has a declared range. Above the limit's
+  maximum, or for an absolute maximum below its minimum, is a failure.
+- **The lower end of a recommended range is not judged.** It is where the
+  part starts to work, not a stress limit, and a rail that can be off does not
+  violate it.
+- **One finding per pin and direction.** A pin beyond its absolute maximum is
+  not reported again against the recommended range.
+- **Pulled-up case.** An `open_drain_output` on a net with no declared voltage
+  that reaches a declared rail through a two-pin resistor is judged at that
+  rail's maximum, because that is where it sits when released. Fitting by
+  variant is not considered (only a part the schematic marks not fitted is
+  left out), and other drivers on the net are not examined.
+- **Not judged:** transients, sequencing, the unpowered state, a limit that
+  applies only in a state, a limit referred to a pin that is not on a 0 V
+  net.
+
+### R-CONN-004 in detail
+
+- The pin list comes from the EDIF export's library cells, which list every
+  pin of every part. A CSV connectivity report cannot support the rule.
+- **Two cases need no record and no pin type**, and are Medium failures. A
+  part with no pin on any net is not connected to anything. A two-pin part
+  that is not a connector, with one pin on no net, does nothing with one
+  terminal open, whatever it is. On the second real board these were an LED
+  placed and never wired, and a capacitor with one pin open. A part that is
+  on no net by design (a jumper shunt) belongs in
+  `ignore_unconnected_prefixes`. Where a record exists it decides instead.
+- The pin's electrical type is not used. The exports give a type only to a
+  pin that is on a net, so a rule that flagged "input or I/O pins on no net"
+  could not tell them from passive ones.
+- Any other part with pins on no net and no record is one indeterminate line
+  naming the pins, so that a transistor terminal on no net is visible before
+  its record exists.
+- A no-connect marker on the drawing is not read as a statement of what the
+  pin is.
 
 ### R-DER-001 in detail
 

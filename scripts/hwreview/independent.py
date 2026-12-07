@@ -26,7 +26,7 @@ import re
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from .edif import EDIF_SUFFIXES, EdifError, read_altium_edif
 
@@ -48,6 +48,9 @@ class ConnectivityReport:
     issues: tuple[tuple[int, str], ...] = field(default_factory=tuple)
     #: Pins listed on two different nets in the report: their membership is unknown.
     conflicted: frozenset[tuple[str, str]] = frozenset()
+    #: Every pin of every part, connected or not, when the report states it (an EDIF export
+    #: does; a CSV of pin-to-net rows cannot). None when the report carries no such list.
+    pins: Mapping[str, tuple[str, ...]] | None = None
 
     @cached_property
     def net_of_pin(self) -> dict[tuple[str, str], str]:
@@ -78,7 +81,7 @@ def load_connectivity_edif(path: str | Path, ignore_net_regex: str) -> Connectiv
         netlist = read_altium_edif(path)
     except EdifError as exc:
         raise ConnectivityReportError(str(exc)) from exc
-    return _build(path, netlist.entries(), ignore_net_regex, [])
+    return _build(path, netlist.entries(), ignore_net_regex, [], {ref.upper(): pins for ref, pins in netlist.pins.items()})
 
 
 def load_connectivity_csv(path: str | Path, ignore_net_regex: str) -> ConnectivityReport:
@@ -112,7 +115,7 @@ def load_connectivity_csv(path: str | Path, ignore_net_regex: str) -> Connectivi
 
 
 def _build(path: str | Path, triples: Iterable[tuple[int, str, str, str]], ignore_net_regex: str,
-           issues: list[tuple[int, str]]) -> ConnectivityReport:
+           issues: list[tuple[int, str]], pins: Mapping[str, tuple[str, ...]] | None = None) -> ConnectivityReport:
     """Make the report from (row or line, designator, pin, net) entries, whichever file they came from."""
     ignore = re.compile(ignore_net_regex, re.IGNORECASE)
     seen: dict[tuple[str, str], tuple[int, str]] = {}
@@ -138,4 +141,4 @@ def _build(path: str | Path, triples: Iterable[tuple[int, str, str, str]], ignor
             seen[key] = (rownum, net)
         recorded.add((refdes, pin, net))
         entries.append((refdes, pin, net))
-    return ConnectivityReport(str(path), tuple(entries), tuple(sorted(issues)), frozenset(conflicted))
+    return ConnectivityReport(str(path), tuple(entries), tuple(sorted(issues)), frozenset(conflicted), pins)

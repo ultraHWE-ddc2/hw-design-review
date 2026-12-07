@@ -156,6 +156,8 @@ class ProtelNetlist:
     version: int = 1  # 1: original Protel format; 2: Protel netlist 2.0
     #: (refdes, pin) -> (pin name, typed-design pin type), from a 2.0 netlist's node lines.
     pin_info: dict[tuple[str, str], tuple[str | None, str]] = field(default_factory=dict)
+    #: Layout directives written after the nets: (net name, rule text, line). No connectivity.
+    directives: list[tuple[str, str, int]] = field(default_factory=list)
 
 
 def read_text(path: str | Path) -> str:
@@ -180,7 +182,22 @@ def parse_protel(text: str) -> ProtelNetlist:
         i += 1
     while i < len(lines):
         line = lines[i].strip()
-        if line == "[":
+        if line in ("[", "(") and result.directives:
+            problems.append(f"line {i + 1}: a component or net block after a layout directive; directives are read "
+                            "only after the last net")
+        if line == "{":
+            # A layout directive: the ECAD tool writes each layout rule of a net as a block of
+            # exactly four lines after the nets: '{', the net's name, the rule text, '}'. Only
+            # that shape is read. It carries no connectivity.
+            body = [ln.strip() for ln in lines[i + 1:i + 4]]
+            if len(body) == 3 and body[2] == "}" and body[0] and body[1] and body[0] not in "{}[]()" and body[1] not in "{}[]()":
+                result.directives.append((body[0], body[1], i + 1))
+                i += 4
+            else:
+                problems.append(f"line {i + 1}: a layout-directive block must be exactly four lines: '{{', a net name, "
+                                "one line of rule text, '}'")
+                i += 1
+        elif line == "[":
             start = i + 1
             end = _find_close(lines, start, "]")
             if end is None:
@@ -246,6 +263,9 @@ def parse_protel(text: str) -> ProtelNetlist:
             seen_pins[node] = name
             nodes.append(node)
         result.nets.append((name, nodes, line_no))
+    for net, _text, line_no in result.directives:
+        if net not in names:
+            problems.append(f"line {line_no}: a layout directive names net {net!r}, which the file does not define")
     if problems:
         raise AltiumParseError(problems)
     return result
@@ -432,6 +452,7 @@ def build_design(
     edif_parameters: dict[str, dict[str, str]] | None = None,
     edif_sha256: str | None = None,
     edif_disputed: dict[str, dict[str, str]] | None = None,
+    edif_directives: list[tuple[str, str, str, int]] | None = None,
 ) -> dict[str, Any]:
     """Assemble a ``hwreview.design/1`` document, its capability report and derivation block.
 
@@ -611,7 +632,7 @@ def build_design(
             else "Altium keeps fitting in variants; compare each variant's BOM instead",
         ),
     }
-    return {
+    doc = {
         "schema": SCHEMA_DESIGN,
         "design": {
             "name": name,
@@ -638,6 +659,12 @@ def build_design(
         "ports": [],
         "net_ties": [],
     }
+    directives = _layout_directives(netlist.directives, edif_directives)
+    if directives:
+        # Only when the exports carry any, so that a design file made before this was read is
+        # still exactly what the parser produces from its exports.
+        doc["derivation"]["layout_directives"] = directives
+    return doc
 
 
 def derive(
@@ -654,6 +681,7 @@ def derive(
     netlist = parse_protel(read_text(netlist_path))
     attrs, columns = load_pin_attributes(pins_path) if pins_path else ({}, set())
     edif_parameters = None
+    edif_directives = None
     edif_disputed: dict[str, dict[str, str]] = {}
     if edif_path:
         try:
@@ -661,6 +689,7 @@ def derive(
         except EdifError as exc:
             raise AltiumParseError(exc.problems) from exc
         edif_parameters = {}
+        edif_directives = edif.net_directives
         for ref, inst in edif.instances.items():
             # The export repeats properties. Identical repeats are one statement; a property stated
             # with two different values is disputed, not settled by whichever comes first.
@@ -680,11 +709,33 @@ def derive(
         netlist, name, revision, sha256_text(netlist_path), attrs, columns,
         sha256_text(pins_path) if pins_path else None, pins_complete_asserted_by, no_erc_means_no_connect,
         no_bom_means_not_fitted, edif_parameters, sha256_text(edif_path) if edif_path else None, edif_disputed,
+        edif_directives,
     )
 
 
 #: EDIF instance properties that describe the export, not the part.
 EDIF_BOOKKEEPING = frozenset({"UniqueId", "ChannelOffset"})
+
+
+def _layout_directives(from_netlist: list[tuple[str, str, int]],
+                       from_edif: list[tuple[str, str, str, int]] | None) -> dict[str, Any] | None:
+    """What the exports say about layout, for the derivation record. None when they say nothing.
+
+    The directives are read so that a raw export can be used as exported. They
+    are not evaluated: no rule looks at a net class or a layout rule. The two
+    exports are compared, and a difference is recorded, because it means they
+    were not written from one project state.
+    """
+    if not from_netlist and not from_edif:
+        return None
+    netlist_rules = sorted({(net, text) for net, text, _line in from_netlist})
+    record: dict[str, Any] = {"netlist": [{"net": net, "rule": text} for net, text in netlist_rules]}
+    if from_edif is not None:
+        edif_rules = sorted({(net, text) for net, kind, text, _line in from_edif if kind == "rule"})
+        record["edif"] = [{"net": net, kind: text} for net, kind, text, _line in sorted(from_edif, key=lambda d: (d[0], d[1], d[2]))]
+        record["exports_agree"] = netlist_rules == edif_rules
+    record["nets"] = sorted({net for net, _t, _l in from_netlist} | {net for net, _k, _t, _l in (from_edif or [])})
+    return record
 
 
 def merge_parameters(from_netlist: dict[str, str], from_edif: dict[str, str]) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
