@@ -794,6 +794,30 @@ def _without_detached_grade(raw: str | None) -> tuple[str, str] | None:
     return None
 
 
+def read_quantity(raw: str | None, unit: str, letter_point: bool = False,
+                  metadata_tokens: frozenset[str] = frozenset()) -> Decimal | None:
+    """One established quantity from a value text, in ``unit``, or None when the text does not establish one.
+
+    The one-sided counterpart of ``compare_values``, for a rule that needs
+    the number itself (a pull-up's resistance), under the same rules of
+    reading: nothing is established when a single capital letter that may be
+    a tolerance grade or a multiplier is written apart after the value
+    ("10 K", "4.7 M"), when the text states a unit of another quantity, or
+    when text is left after the value that is neither a recognised attribute,
+    a plain grade letter (J, D, C, B) nor declared as descriptive. The class
+    of the part does not settle the first case; only a declared field
+    convention would (review round 14, A-91).
+    """
+    if not raw or _without_detached_grade(raw) is not None:
+        return None
+    value = parse_value(raw, letter_point=letter_point)
+    if value is None or value.number is None or value.unit not in (None, unit) or value.conflicting:
+        return None
+    if any(t.casefold() not in metadata_tokens and not (len(t) == 1 and t in _PLAIN_GRADES) for t in value.unparsed):
+        return None
+    return value.number
+
+
 def compare_values(a: str | None, b: str | None, labels: tuple[str, str] = ("first", "second"),
                    letter_point: bool = False, identifier: bool = False,
                    expected_unit: str | None = None, unit_required: bool = False,

@@ -58,6 +58,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from .layoutrules import parse_layout_rule
 
 #: File name endings read as EDIF.
 EDIF_SUFFIXES = (".edf", ".edif", ".edn")
@@ -280,6 +281,11 @@ def parse_altium_edif(text: str, source: str = "<text>") -> EdifNetlist:
                     problem(line_no, f"net property {name!r} before the net's Joined block")
                 elif ident not in _NET_DIRECTIVES:
                     problem(line_no, f"net property {name!r} is not one this reader knows (ClassName, Rule)")
+                elif not match.group("value").strip():
+                    problem(line_no, f"net property {name!r} is empty")
+                elif _NET_DIRECTIVES[ident] == "rule" and parse_layout_rule(match.group("value")) is None:
+                    problem(line_no, f"net property {name!r} does not hold a layout rule (a rule name, then its settings "
+                                     f"in square brackets): {match.group('value')[:40]!r}")
                 else:
                     net_directives.append((net_name or "", _NET_DIRECTIVES[ident], match.group("value"), line_no))
             elif instance is None or not inside("instance"):

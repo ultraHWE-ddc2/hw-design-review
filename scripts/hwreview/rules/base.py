@@ -51,6 +51,8 @@ class RuleEvaluation:
     verified: dict[str, set[str]] = field(default_factory=dict)
     skipped: dict[str, str] = field(default_factory=dict)
     exemptions: list[SubjectNote] = field(default_factory=list)
+    #: Counts that say what the judged subjects are; see ``RuleRun.coverage``.
+    coverage: dict[str, int] = field(default_factory=dict)
 
     def skip(self, subject: str, reason: str) -> None:
         """Leave a subject unjudged: neither passed nor failed, so it cannot close a finding."""
@@ -83,6 +85,22 @@ class RuleEvaluation:
     ) -> None:
         self.results.append(
             SubjectResult(subject, Outcome.INDETERMINATE, message, None, tuple(evidence), dict(context or {}))
+        )
+
+    def lead(
+        self,
+        subject: str,
+        message: str,
+        evidence: Iterable[Evidence] = (),
+        context: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Record a review lead: something an engineer has to read, which contradicts no stated requirement.
+
+        It is an INDETERMINATE result. It opens no finding, its subject has not
+        passed, and a rule with a lead has not passed.
+        """
+        self.results.append(
+            SubjectResult(subject, Outcome.INDETERMINATE, message, None, tuple(evidence), dict(context or {}), lead=True)
         )
 
     def verify(self, subject: str, aspects: Iterable[str]) -> None:

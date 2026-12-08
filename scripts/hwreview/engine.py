@@ -102,7 +102,7 @@ def evaluate_rule(rule: Rule, inputs: ReviewInputs) -> RuleRun:
     verified = {s: frozenset(a) for s, a in sorted(ev.verified.items()) if s in ev.evaluated}
     return RuleRun(rule.rule_id, rule.version, rule.title, outcome, reason, frozenset(ev.evaluated), results, digest,
                    notes, verified, dict(sorted(ev.skipped.items())),
-                   tuple(sorted(ev.exemptions, key=lambda n: n.subject)))
+                   tuple(sorted(ev.exemptions, key=lambda n: n.subject)), dict(ev.coverage))
 
 
 def run_rules(inputs: ReviewInputs, rules: Iterable[Rule]) -> list[RuleRun]:

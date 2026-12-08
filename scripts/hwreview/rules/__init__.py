@@ -45,7 +45,8 @@ RULES_1A: tuple[Rule, ...] = (
 #: First rules of the second layer: sizing and rating against declared operating conditions.
 #: Draft, not yet reviewed externally. See references/rules_1B.md.
 #: d5 adds the three rules that rest on reviewed pin records (rules/pins.py).
-RULESET_1B_ID = "1B-2026-11-30-d5"
+#: d6 revises those three after their first external review (round 14, A-86 to A-95).
+RULESET_1B_ID = "1B-2026-11-30-d6"
 
 RULES_1B: tuple[Rule, ...] = (
     CapacitorVoltageDerating(),

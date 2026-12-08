@@ -148,14 +148,34 @@ class and layout rules. `parse-altium` reads them where they appear in a known
 shape and nowhere else:
 
 - Protel netlist: after the last net, blocks of exactly four lines: `{`, a net
-  name the file defines, one line of rule text, `}`.
+  name the file defines, one line holding a layout rule, `}`.
 - EDIF: inside a `Net` block, after its `Joined` block, properties named
-  `ClassName` or `Rule`.
+  `ClassName` (not empty) or `Rule` (a layout rule).
+
+**A layout rule** is one line of this shape, established from real exports
+and not from a format specification (`scripts/hwreview/layoutrules.py`):
+
+    <rule name> [<setting> = <number><unit>  <setting> = <number><unit> ...]
+
+for example `Length Constraint [Min Length = 0mm    Max Length = 50mm]`. The
+rule name and the setting names are words of letters; each setting is a
+number with an optional unit. A block whose text is anything else (node
+references, free text, a rule with text after its bracket) is refused: it is
+not read past because it sits where a directive would (round 14, A-94).
+
+Three rule families have been seen in real exports: `Length Constraint`,
+`Matched Net Lengths` and `Daisy Chain Stub Length`. A rule of the right
+shape under another name is read, since the shape leaves no room for
+connectivity, and is listed as `unverified_families`, to be checked against
+the exporter. Whether the exporter writes other shapes is not established.
 
 Anything else is refused, as before. The directives carry no connectivity and
 are not evaluated by any rule. When an export carries any, the design file's
 derivation block gains `layout_directives`: what each export stated, the nets
 concerned, and `exports_agree`, false when the netlist and the EDIF do not
-carry the same rules (they were then not written from one project state). A
-design file made from exports with no directives has no such entry. A run
-lists the nets in its notes.
+carry the same rules. A difference is a **baseline discrepancy**, to be
+explained before the baseline is accepted. It is not a connectivity failure,
+and it does not by itself show that the files come from different saved
+states: the two exporters may write the same rules differently. A design file
+made from exports with no directives has no such entry. A run lists the nets
+in its notes, and says so when the exports differ.

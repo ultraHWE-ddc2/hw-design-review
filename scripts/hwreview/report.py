@@ -17,7 +17,7 @@ from .coverage import CoverageRow, not_built
 from .engine import LabelDecision
 from .findings import Register, RegisterUpdate
 from .manifest import RunManifest
-from .outcomes import SEVERITY_ORDER, Outcome, RuleRun
+from .outcomes import SEVERITY_ORDER, Outcome, RuleRun, Severity
 from .rules import RULES_1A, RULES_1B
 
 
@@ -193,8 +193,11 @@ def layer_outcomes(result: ReviewResult) -> list[dict[str, Any]]:
             "outcomes": {o.value: sum(1 for r in runs if r.outcome is o) for o in Outcome if any(r.outcome is o for r in runs)},
             "open_findings": len(blocking),
             "subjects_judged": sum(len(r.evaluated) for r in runs),
-            "subjects_indeterminate": sum(len(r.indeterminates) for r in runs),
+            "subjects_indeterminate": sum(len(r.undecided) for r in runs),
+            "review_leads": sum(len(r.leads) for r in runs),
             "subjects_left_unjudged": sum(len(r.skipped) for r in runs),
+            # What the judged subjects are, rule by rule, where a rule says (round 14, point 4).
+            "coverage": {r.rule_id: dict(r.coverage) for r in runs if r.coverage},
             "not_run": sorted(r.rule_id for r in runs if r.outcome in (Outcome.UNSUPPORTED, Outcome.NOT_APPLICABLE)
                               or (r.outcome is Outcome.INDETERMINATE and not r.evaluated and not r.results)),
         })
@@ -222,6 +225,49 @@ def grouped_findings(findings: list) -> list[tuple[str, list]]:
     return [(title, items) for title, items in groups if items]
 
 
+def group_of(rule_id: str) -> str:
+    return next((title for title, rules in FINDING_GROUPS if rule_id in rules), "Other")
+
+
+def is_review_lead(finding) -> bool:
+    """An open finding that is an observation to read, not an established violation.
+
+    Two net names that differ by one inserted digit are worth a look and are
+    usually deliberate (a numbered bus). The frozen rule still raises them as
+    Low findings, and they are still decided in the register; the report
+    lists them with the review leads so they do not sit among the findings
+    that say something is wrong (round 14, point 9).
+    """
+    return finding.rule_id == "R-NAME-001" and finding.severity is Severity.LOW
+
+
+#: The draft rules that rest on pin records.
+PIN_RULES = ("R-PIN-001", "R-LIM-001", "R-CONN-004")
+
+
+def pin_check_statement(result: ReviewResult) -> str:
+    """What the pin checks rest on, in one paragraph; "" when no pin records were given.
+
+    Three things are said apart, because none follows from another: how
+    mature the rules are, what stands behind the records, and how much of the
+    board the records reach (round 14).
+    """
+    run = next((r for r in result.runs if r.rule_id == "R-PIN-001" and r.coverage), None)
+    if run is None:
+        return ""
+    c = run.coverage
+    matched = c["parts"] - c["with no pin record"]
+    raised = [f for f in result.register.findings.values() if f.is_blocking and f.rule_id in PIN_RULES]
+    unapproved = [f for f in raised if f.evidence_status != "approved pin record"]
+    leads = sum(len(r.leads) for r in result.runs if r.rule_id in PIN_RULES)
+    return (f"**Exploratory pin checks.** Rule maturity: {', '.join(PIN_RULES)} are draft rules, not accepted by external "
+            f"review. Evidence: pin records were matched to {matched} of {c['parts']} parts ({c['with an approved pin record']} "
+            f"on an approved record, {c['with a DRAFT pin record']} on a DRAFT record, {c['with a provisional match']} on a "
+            f"provisional match). Raised: {len(raised)} potential violation(s), {len(unapproved)} of which rest on records "
+            f"that are not approved evidence, and {leads} review lead(s). Coverage: parts with no record, and requirements "
+            "the rules do not model, were not checked. Nothing here is a pass unless it rests on an approved record.")
+
+
 def to_markdown(result: ReviewResult) -> str:
     m = result.manifest
     reg = result.register
@@ -245,17 +291,33 @@ def to_markdown(result: ReviewResult) -> str:
     add("")
     add("## Outcome by layer")
     add("")
-    add("| Layer | Outcome | Rules | Rule outcomes | Open findings | Subjects judged | Indeterminate | Left unjudged | Rules that did not run |")
-    add("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
-    for layer in layer_outcomes(result):
+    add("| Layer | Outcome | Rules | Rule outcomes | Open findings | Subjects judged | Indeterminate | Review leads | Left unjudged | Rules that did not run |")
+    add("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    layers = layer_outcomes(result)
+    for layer in layers:
         outcomes = ", ".join(f"{n} {o}" for o, n in layer["outcomes"].items())
         add(f"| {layer['layer']} | **{layer['label']}** | {layer['rules']} | {outcomes} | {layer['open_findings']} | "
-            f"{layer['subjects_judged']} | {layer['subjects_indeterminate']} | {layer['subjects_left_unjudged']} | "
-            f"{', '.join(layer['not_run']) or 'none'} |")
+            f"{layer['subjects_judged']} | {layer['subjects_indeterminate']} | {layer['review_leads']} | "
+            f"{layer['subjects_left_unjudged']} | {', '.join(layer['not_run']) or 'none'} |")
     add("")
-    add("\"Left unjudged\" counts subjects a rule deliberately did not judge (for example a net left to another "
-        "rule). A rule that passed covers only the subjects it judged.")
+    add("\"Left unjudged\" counts subjects a rule deliberately did not judge: a net left to another rule, or a "
+        "result that would rest on a draft pin record. A rule that passed covers only the subjects it judged. "
+        "\"Review leads\" are observations to read, not violations; they are listed under their own heading.")
     add("")
+    if any(layer["coverage"] for layer in layers):
+        add("What the counts stand for, where a rule says:")
+        add("")
+        add("| Layer | Rule | What | Count |")
+        add("| --- | --- | --- | --- |")
+        for layer in layers:
+            for rule_id, counts in layer["coverage"].items():
+                for what, count in counts.items():
+                    add(f"| {layer['layer'].split(':')[0]} | {rule_id} | {_cell(what)} | {count} |")
+        add("")
+    statement = pin_check_statement(result)
+    if statement:
+        add(statement)
+        add("")
 
     add("## Run manifest")
     add("")
@@ -306,30 +368,73 @@ def to_markdown(result: ReviewResult) -> str:
     accepted = [f for f in findings if f.is_waived]
     stale = [f for f in findings if f.is_open and f.not_reverified]
 
+    lead_findings = [f for f in blocking if is_review_lead(f)]
+    stated = [f for f in blocking if not is_review_lead(f)]
+    lead_results = [(r.rule_id, item) for r in result.runs for item in r.leads]
+
+    def finding_rows(items: list, with_group: bool) -> None:
+        add("| ID | Severity | Evidence status | Rule | " + ("About | " if with_group else "") + "Finding | Evidence | Lifecycle |")
+        add("| --- | --- | --- | --- | " + ("--- | " if with_group else "") + "--- | --- | --- |")
+        for f in items:
+            ev = "; ".join(f"{e['source']} {e['location']}: {e['claim']}" for e in f.evidence)
+            add(f"| {f.finding_id} | {f.severity.value} | {_cell(f.evidence_status or '-')} | {f.rule_id} | "
+                + (f"{group_of(f.rule_id)} | " if with_group else "")
+                + f"{_cell(f.message)} | {_cell(ev)} | {f.lifecycle.value} |")
+        add("")
+
     add(f"## Open findings ({len(blocking)})")
     add("")
     if blocking:
-        groups = grouped_findings(blocking)
-        add("Grouped by what the findings are about; within a group, most severe first. Every finding is listed.")
+        add("High-severity findings come first, whatever they are about. The rest follow, grouped by what they are "
+            "about, most severe first. Every finding is listed once. Severity says how serious a finding is if it is "
+            "real; \"Evidence status\" says what stands behind the evidence of a draft rule, and is a separate thing: "
+            "a High finding on a DRAFT pin record is still to be acted on."
+            + (f" {len(lead_findings)} open finding(s) are review leads and are listed under \"Review leads\"."
+               if lead_findings else ""))
         add("")
-        add("| Group | Findings | By rule |")
-        add("| --- | --- | --- |")
-        for title, items in groups:
+        add("| About | Findings | High | By rule |")
+        add("| --- | --- | --- | --- |")
+        for title, items in grouped_findings(stated):
             by_rule: dict[str, int] = {}
             for f in items:
                 by_rule[f.rule_id] = by_rule.get(f.rule_id, 0) + 1
-            add(f"| {title} | {len(items)} | {', '.join(f'{rule} {count}' for rule, count in sorted(by_rule.items()))} |")
+            add(f"| {title} | {len(items)} | {sum(1 for f in items if f.severity is Severity.HIGH)} | "
+                f"{', '.join(f'{rule} {count}' for rule, count in sorted(by_rule.items()))} |")
         add("")
-        for title, items in groups:
-            add(f"### {title} ({len(items)})")
+        high = [f for f in stated if f.severity is Severity.HIGH]
+        if high:
+            add(f"### High severity ({len(high)})")
             add("")
-            add("| ID | Severity | Rule | Finding | Evidence | Lifecycle |")
-            add("| --- | --- | --- | --- | --- | --- |")
-            for f in items:
-                ev = "; ".join(f"{e['source']} {e['location']}: {e['claim']}" for e in f.evidence)
-                add(f"| {f.finding_id} | {f.severity.value} | {f.rule_id} | {_cell(f.message)} | {_cell(ev)} | {f.lifecycle.value} |")
+            finding_rows(high, with_group=True)
+        for title, items in grouped_findings([f for f in stated if f.severity is not Severity.HIGH]):
+            add(f"### {title}: medium and low ({len(items)})")
             add("")
+            finding_rows(items, with_group=False)
     else:
+        add("None.")
+        add("")
+
+    add(f"## Review leads ({len(lead_findings) + len(lead_results)})")
+    add("")
+    if lead_findings or lead_results:
+        add("Observations an engineer has to read. None is an established violation of a stated requirement: each "
+            "can be deliberate. They are kept apart from the findings above so that neither buries the other.")
+        add("")
+    if lead_findings:
+        add("Open findings of a frozen rule that are leads (decide them in the register like any finding):")
+        add("")
+        add("| ID | Rule | Lead | Lifecycle |")
+        add("| --- | --- | --- | --- |")
+        for f in lead_findings:
+            add(f"| {f.finding_id} | {f.rule_id} | {_cell(f.message)} | {f.lifecycle.value} |")
+        add("")
+    if lead_results:
+        add("Leads from the draft rules (not findings; a rule with a lead has not passed):")
+        add("")
+        for rule_id, item in lead_results:
+            add(f"- {rule_id} {item.subject}: {item.message}")
+        add("")
+    if not lead_findings and not lead_results:
         add("None.")
         add("")
 
@@ -393,10 +498,12 @@ def to_markdown(result: ReviewResult) -> str:
     if incomplete:
         for r in incomplete:
             add(f"- **{r.rule_id}** {r.title}: {r.outcome.value}. {r.reason}".rstrip())
-            for item in r.indeterminates[:20]:
+            for item in r.undecided[:20]:
                 add(f"    - {item.subject}: {item.message}")
-            if len(r.indeterminates) > 20:
-                add(f"    - and {len(r.indeterminates) - 20} more (see the JSON report)")
+            if len(r.undecided) > 20:
+                add(f"    - and {len(r.undecided) - 20} more (see the JSON report)")
+            if r.leads:
+                add(f"    - {len(r.leads)} review lead(s), listed under \"Review leads\"")
     else:
         add("None.")
     add("")

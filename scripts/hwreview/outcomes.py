@@ -59,8 +59,15 @@ class SubjectResult:
     #: Canonical facts the result rests on. They feed the finding fingerprint,
     #: so a waiver is invalidated when any of them changes. JSON-serialisable.
     context: Mapping[str, Any] = field(default_factory=dict)
+    #: A review lead: an observation an engineer has to read, which no stated requirement
+    #: contradicts (two terminals of one part on one net, a pull-up to a rail above a pin's
+    #: limit). It is INDETERMINATE: it is not a failure, it opens no finding, and its subject
+    #: has not passed (round 14: A-89, A-93).
+    lead: bool = False
 
     def __post_init__(self) -> None:
+        if self.lead and self.outcome is not Outcome.INDETERMINATE:
+            raise ValueError(f"{self.subject}: a review lead is an INDETERMINATE result, not {self.outcome.value}")
         if self.outcome not in (Outcome.FAIL, Outcome.INDETERMINATE):
             raise ValueError(
                 f"{self.subject}: a subject result must be FAIL or INDETERMINATE, "
@@ -80,6 +87,8 @@ class SubjectResult:
             data["severity"] = self.severity.value
         if self.context:
             data["context"] = dict(self.context)
+        if self.lead:
+            data["lead"] = True
         return data
 
 
@@ -123,6 +132,10 @@ class RuleRun:
     skipped: Mapping[str, str] = field(default_factory=dict)
     #: Skips that come from a configuration exemption (an allow-list entry). Shown in every report.
     exemptions: tuple[SubjectNote, ...] = ()
+    #: What the judged subjects are, in counts the rule states itself ("nominal value compared":
+    #: 400). Shown beside the layer table, so a reader does not have to open a rule's reason to
+    #: learn what "subjects judged" counts (round 14, point 4).
+    coverage: Mapping[str, int] = field(default_factory=dict)
 
     def uncompared(self, subject: str) -> set[str]:
         """Aspects a passing subject's check could not compare (for display)."""
@@ -137,7 +150,17 @@ class RuleRun:
 
     @property
     def indeterminates(self) -> tuple[SubjectResult, ...]:
+        """Every INDETERMINATE result, review leads included: none of them is a pass."""
         return tuple(r for r in self.results if r.outcome is Outcome.INDETERMINATE)
+
+    @property
+    def leads(self) -> tuple[SubjectResult, ...]:
+        return tuple(r for r in self.results if r.lead)
+
+    @property
+    def undecided(self) -> tuple[SubjectResult, ...]:
+        """INDETERMINATE results that are not review leads: an input was missing or unconfirmed."""
+        return tuple(r for r in self.results if r.outcome is Outcome.INDETERMINATE and not r.lead)
 
     def subject_passed(self, subject: str) -> bool:
         """True only if this run examined ``subject`` and it did not fail."""
@@ -159,6 +182,7 @@ class RuleRun:
             "notes": [n.to_dict() for n in sorted(self.notes, key=lambda n: n.subject)],
             "skipped": dict(sorted(self.skipped.items())),
             "exemptions": [n.to_dict() for n in sorted(self.exemptions, key=lambda n: n.subject)],
+            "coverage": dict(self.coverage),
         }
 
 

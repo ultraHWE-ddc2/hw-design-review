@@ -29,7 +29,7 @@ import math
 import re
 from typing import Mapping
 
-from ..bom import parse_value
+from ..bom import read_quantity
 from ..capability import Capability
 from ..config import natural_key, refdes_prefix
 from ..evidence import EvidenceKind
@@ -64,18 +64,19 @@ def parse_resistance(text: str) -> float | None:
 
     Used only on parts of a declared resistor class, so a number with no unit
     ("4.7k", "33", "4k7") is a resistance (round 13, item f). The number is
-    read by the value parser the BOM rules use, not by a second, looser one:
-    a unit of another dimension, text left after the value, or anything that
-    parser does not read, is unreadable here. "10kO" and "240KO", an ohm sign
-    written as the letter O, are read by ``parse_ohms``.
+    read by ``bom.read_quantity``, the same reading the BOM value comparison
+    rests on, with the same ambiguity rules: "10 K" and "4.7 M", a capital
+    letter written apart that may be a tolerance grade, establish nothing
+    here either (A-91), and neither does a unit of another dimension or text
+    left after the value. "10kO" and "240KO", an ohm sign written as the
+    letter O, are read by ``parse_ohms``; there the letter stands against a
+    unit, so it is a multiplier.
     """
     ohms = parse_ohms(text)
     if ohms is not None:
         return ohms
-    value = parse_value(text, letter_point=True)
-    if value is None or value.number is None or value.unit not in (None, "ohm") or value.unparsed:
-        return None
-    return _finite(float(value.number))
+    value = read_quantity(text, "ohm", letter_point=True)
+    return _finite(float(value)) if value is not None else None
 
 
 def _finite(value: float) -> float | None:

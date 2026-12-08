@@ -228,17 +228,26 @@ def cmd_run(args: argparse.Namespace, out=None) -> int:
                      f"the exports and are not evaluated: {', '.join(directives['nets'][:8])}"
                      + (" ..." if len(directives["nets"]) > 8 else "")
                      + ("" if directives.get("exports_agree", True) else
-                        ". The netlist and the EDIF export do not carry the same layout rules, so they were not written "
-                        "from one project state"))
+                        ". BASELINE DISCREPANCY: the netlist and the EDIF export do not carry the same layout rules. "
+                        "Explain it before the baseline is accepted; the exporters may write rules differently, or the "
+                        "files may come from different saved states")
+                     + ("" if not directives.get("unverified_families") else
+                        ". Layout rule families not seen in a real export before, read by their shape and to be "
+                        f"verified: {', '.join(directives['unverified_families'])}"))
     if pin_records is not None:
         matched = pin_records.match(design, review_inputs.boms, connectivity.pins if connectivity is not None else None,
                                     config.passive_value_prefixes)
         used = {m.record.source: m.record for m in matched.values() if m.record is not None}
-        drafts = sorted(name for name, record in used.items() if not record.signed)
+        drafts = sorted(f"{name} ({record.status})" for name, record in used.items() if not record.signed)
+        provisional = sorted({f"{m.record.source} ({m.provisional})" for m in matched.values()
+                              if m.record is not None and m.record.signed and m.provisional})
         notes.append(f"pin records: {len(pin_records.records)} loaded from {pin_records.directory}; "
                      f"{sum(1 for m in matched.values() if m.record is not None)} of {len(matched)} part(s) matched "
-                     f"{len(used)} of them" + (f". DRAFT, not signed: {', '.join(drafts)}. Results that rest on a draft record "
-                                               "are exploratory" if drafts else ""))
+                     f"{len(used)} of them"
+                     + (f". Not approved evidence: {'; '.join(drafts)}" if drafts else "")
+                     + (f". Matched provisionally: {'; '.join(provisional)}" if provisional else "")
+                     + (". A result that rests on one of these can raise a finding; it is not a pass and cannot close a "
+                        "finding" if drafts or provisional else ""))
     for bom in review_inputs.boms:
         if bom.fitting_basis:
             gone = sorted(bom.absent_not_fitted, key=natural_key)

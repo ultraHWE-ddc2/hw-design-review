@@ -1,6 +1,6 @@
 # 1B rule list (draft) and the three layers
 
-Draft `1B-2026-11-30-d5`, revised after review rounds 9, 10 and 13 (A-57 to A-63, A-67 to A-70, and the reviewer's item f on R-I2C-001). d5 adds three rules that rest on reviewed pin records (R-PIN-001, R-LIM-001, R-CONN-004), built after two real boards showed that the errors that mattered were pin-function and pin-limit errors. Those three have not been reviewed externally. Not frozen. Rounds 11 to 13 also changed the buck trial (A-74 to A-76, A-79 to A-81, A-84, A-85). A run
+Draft `1B-2026-11-30-d6`, revised after review rounds 9, 10, 13 and 14 (A-57 to A-63, A-67 to A-70, the reviewer's item f on R-I2C-001, and A-86 to A-95). d5 added three rules that rest on reviewed pin records (R-PIN-001, R-LIM-001, R-CONN-004), built after two real boards showed that the errors that mattered were pin-function and pin-limit errors. Round 14 was their first external review: it accepted each with changes, and d6 makes those changes. They are not accepted for reliance. Not frozen. Rounds 11 to 14 also changed the buck trial (A-74 to A-76, A-79 to A-81, A-84, A-85, A-92). A run
 executes the frozen 1A rules and these rules together; its manifest records
 the identifier `<1A ruleset>+<1B ruleset>` and every rule version.
 
@@ -9,7 +9,7 @@ the identifier `<1A ruleset>+<1B ruleset>` and every rule version.
 | Layer | Question | Where it lives | State |
 | --- | --- | --- | --- |
 | 1. Consistency | Do the netlist, the BOMs and the variants agree, and is anything unconnected or undriven? | `rules_1A.md`, rules R-VAL, R-CONN, R-NAME, R-PORT, R-BOM, R-VAR | Frozen baseline, under external review |
-| 2. Ratings and pin checks | Is each part within its rating where it sits, and is each pin on a net its datasheet allows, given what the engineer declares and what the pin records state? | This file, rules R-DER, R-I2C, R-PIN, R-LIM, R-CONN-004 | Draft |
+| 2. Ratings and pin checks | Is each part within its rating where it sits, and does any pin contradict what its pin record states, given what the engineer declares? | This file, rules R-DER, R-I2C, R-PIN, R-LIM, R-CONN-004 | Draft |
 | 3. Design calculations | Is each circuit sized correctly for its job (ripple, saturation, current limit, loop)? | `scripts/hwreview/calc/`, the parts library | Trial: one topology, outside the rule list |
 
 Layer 1 needs only the exports. Layer 2 also needs declarations of operating
@@ -23,9 +23,37 @@ records, and a description of each circuit's design intent.
 | --- | --- | --- | --- | --- | --- | --- |
 | R-DER-001 | 1.0.0 | For every two-terminal capacitor, the largest voltage the declared rail ranges allow across it, against its rated voltage from the library. Above the rating: High. Above the declared derating limit: Medium | component_parameters | design; rail_voltages, derating_policy, capacitor_prefixes | Medium | rail_voltages or derating_policy not declared; a terminal on a net of undeclared voltage (the net is reported, the capacitor is not judged); rated voltage missing, unreadable or stated twice with different values; not a two-terminal part |
 | R-I2C-001 | 1.3.0 | For each declared bus line and each variant, each segment of the line that holds a device pin: a pull-up must be fitted (High if none, which also catches a device cut off by an unfitted series resistor); the effective pull-up must be at least (Vrail - 0.4 V) / Isink for the declared mode, and at most trise / (0.8473 x Cbus) when the bus capacitance is declared | component_parameters | design, BOMs; i2c_buses, rail_voltages, resistor_prefixes, fitting_from_boms | Medium | i2c_buses or rail_voltages not declared; bus capacitance not declared (the message gives the capacitance the fitted pull-up supports); fitting unknown for a pull-up or a series resistor; resistance missing or unreadable. Not applicable when i2c_buses is declared as [] |
-| R-PIN-001 | 0.1.0 | For every part with a pin record: a supply input on a net declared at 0 V, a ground pin on a net declared above 0 V, and a pin that must not be connected sharing a net, are High failures. Two different terminals of one discrete part on one net are a Low review lead | none | design, pin records; supply_nets, rail_voltages | High | No pin records given; a supply input or ground pin on a net that is not declared either way; any draft record used |
-| R-LIM-001 | 0.1.0 | For every pin with a continuous limit in its record: the declared range of its net against the limit. Beyond an absolute maximum: High. Above a recommended range: Medium. An open-drain output on an undeclared net is judged at the rail its pull-up goes to | none | design, pin records; rail_voltages, resistor_prefixes | High | No pin records given; rail_voltages not declared; a limit that applies only in a state, or is referred to a pin not on a 0 V net; a pin on a net of undeclared voltage (the net is reported); any draft record used |
-| R-CONN-004 | 0.2.0 | Every pin on no net, from the complete pin list in the EDIF export. With a record: a pin that must be connected is a High failure; a pin that may be unused, has no internal connection or must not be connected is in order. Without a record, two cases are Medium failures on the netlist alone: a part with no pin on any net, and a two-pin part that is not a connector with one pin on no net | none | design, EDIF connectivity report, pin records; ignore_unconnected_prefixes, connector_prefixes | High | The connectivity report is not an EDIF export; any other part with a pin on no net and no record (one line per part, naming the pins); a state-dependent pin; any draft record used |
+| R-PIN-001 | 0.2.0 | Pin-record contradictions. For every part with a pin record: a supply input on the same net as the part's own ground pin, or on a net declared at the same fixed voltage as that pin's net, and a pin that must not be connected sharing a net, are High failures. A ground pin on a net declared off 0 V, and two different terminals of one discrete part on one net, are review leads | none | design, pin records; supply_nets, rail_voltages | High | No pin records given; a supply input or ground pin on a net that is not declared either way; a supply input whose part has no ground pin on a declared net; any record that is not approved evidence (the subject is left unjudged) |
+| R-LIM-001 | 0.2.0 | For every pin with a continuous limit in its record, on a net with a declared range: the range against each limit. Beyond an absolute maximum: High. Above a recommended range: Medium. A pass names the limits compared. An open-drain output on an undeclared net with a resistor to a rail above its absolute maximum is a review lead | none | design, BOMs, pin records; rail_voltages, resistor_prefixes | High | No pin records given; rail_voltages not declared; a limit that applies only in a state, or is referred to a pin not on a 0 V net; a pin on a net of undeclared voltage (the net is reported); any record that is not approved evidence |
+| R-CONN-004 | 0.3.0 | Every pin on no net, from the complete pin list in the EDIF export. With a record: a pin that must be connected is a High failure unless no variant fits the part; a pin that may be unused, has no internal connection or must not be connected is in order. Without a record nothing is a failure: a part with no pin on any net, and a two-pin part that is not a connector with one pin on no net, are review leads, each with the variants that fit the part | none | design, BOMs, EDIF connectivity report, pin records; ignore_unconnected_prefixes, connector_prefixes | High | The connectivity report is not an EDIF export; a part the EDIF lists no pins for, or whose pins the two exports disagree about; any other part with a pin on no net and no record (one line per part, naming the pins); a state-dependent pin; any record that is not approved evidence |
+
+### Failures, review leads and passes
+
+The three pin rules give three kinds of result, kept apart (round 14):
+
+- A **failure** is a stated requirement contradicted by the netlist or by a
+  declaration. It opens a finding whatever stands behind the record. The
+  finding carries an **evidence status** beside its severity: `approved pin
+  record`, `DRAFT pin record`, or `approved pin record, provisional match`.
+  Severity says how serious the finding is if it is real; the status says how
+  far its evidence has been approved. A High finding on a draft record is
+  still to be acted on.
+- A **review lead** is an observation an engineer has to read, which
+  contradicts no stated requirement and can be deliberate. It is an
+  indeterminate result: it opens no finding, its subject has not passed, and
+  a rule with a lead has not passed. The report lists leads under their own
+  heading. A lead cannot yet be given a recorded decision; that is not built.
+- A **pass** is given only on approved evidence: a signed record, with
+  complete evidence, matched to a part whose identity is established. A
+  subject that would pass on a draft record or a provisional match is **left
+  unjudged**. It is not a pass, so it cannot close a finding (A-86). One
+  thing closes a finding whatever stands behind the record: a pin that was on
+  no net and is now on a net, because that is read from the exports.
+
+A pass covers the aspect it names and nothing else: `supply against own
+ground`, `ground at 0 V`, `left unconnected`, `absolute maximum`,
+`recommended maximum`, `connection requirement`. A finding closes only when
+the aspect it is about is the one verified.
 
 ### Pin records
 
@@ -37,56 +65,118 @@ library part, schema `hwreview.pinrecord/1`, in a directory given with
 
 - **Identity.** `library_name`, `library_reference`, `footprint`, and
   `pin_numbers_digest`: the SHA-256 of the part's pin numbers, one per line,
-  in natural order. The digest detects a record applied to a symbol with other
-  pins. It covers numbers, not names, because the exports give no name for a
-  pin on no net. It does not detect a changed function or limit.
+  in natural order. The digest is an inventory check: it detects a record
+  applied to a symbol with other pins. It covers numbers, not names, because
+  the exports give no name for a pin on no net. It does not show that the
+  symbol is unchanged, and it does not detect a changed function or limit.
 - **Applicability.** `applies_to` lists manufacturer, part number and package.
-  A record applies to a design part only when library name, library
-  reference, footprint and pin numbers all match and every part number the
-  design gives for the part is listed. The part number comes from the BOMs
-  that list the part; failing that from its library parameters; failing that
-  from its value field, on a part class that is not declared numeric. No
-  match means no record: the part is as it was, and is counted as not covered.
-  Two records that match one part match neither.
+  One record is for one package: entries that name different packages are
+  refused. The record binds its footprint to that package, and the sign-off
+  is what stands behind the binding.
+- **Matching** (A-87). A record applies to a design part only when library
+  name, library reference, footprint and pin numbers all match, and every
+  statement of the part's identity that the inputs make is one the record
+  names. The statements are collected from all of these, never from the first
+  that answers: each BOM that lists the part, with its manufacturer; every
+  library parameter whose name is a part number (`Manufacturer Part Number`,
+  `Manufacturer Part Number 2`, `MPN`, `Part Number`), with the manufacturer
+  parameter of the same number; and the design file's own part-number field.
+  A statement with a manufacturer must match an entry's manufacturer and part
+  number, compared without regard to case and spacing; one without must match
+  a part number. One statement the record does not name means no match, and
+  the reason quotes it. So a library parameter that names another part is not
+  overridden by a BOM, a substitution in another variant's BOM is not
+  ignored, and the same part number from another manufacturer is another
+  part. The exports disputing any identity parameter means no match. No match
+  means no record: the part is as it was, and is counted as not covered. Two
+  records that match one part match neither.
+- **A provisional match.** When nothing contradicts the record and the
+  identity is still not established, the match is made and marked
+  provisional: no input states the manufacturer of the part number, or the
+  part number comes from the value field alone (used only when no BOM or
+  library parameter states one, on a part class that is not declared
+  numeric). A provisional match counts as a draft does.
 - **Each pin** has a `role` (`supply_input`, `supply_output`, `ground`,
   `signal_input`, `signal_output`, `open_drain_output`, `bidirectional`,
   `analog`, `passive`, `no_internal_connection`), a `connection`
   (`must_connect`, `may_be_unused`, `must_not_connect`, or `state_dependent`
   with its condition), optionally `needs_external_source` (false for a pin the
   part drives itself, such as a timing pin), optionally a `terminal` for a
-  discrete part, and `limits`.
+  discrete part, and `limits`. A supply or ground pin marked
+  `must_not_connect` is refused: the two statements contradict each other.
 - **A limit** has a `kind` (`absolute_maximum` or `recommended`), `min_v` and
   `max_v`, the `reference` pin it is measured against, `applies_when`
   (`always`, or a state in words) and a `duration` (`continuous` or
-  `transient`).
-- **Evidence** per pin: the document, its revision, and where; `basis` is
-  `quoted` or `derived`, and a derived entry gives its reasoning.
+  `transient`). Both `min_v` and `max_v` are written, each a number or
+  `null`: an end that does not exist is stated, not left out.
+- **Every key is checked, at every level** (A-88). A key the schema does not
+  name is refused, in the record, its identity, an `applies_to` entry, a pin,
+  a limit, the evidence and the sign-off. A limit written `max_volts` would
+  otherwise be a limit with no upper end.
+- **Evidence** per pin: the document, its revision, the document's SHA-256,
+  and a page or section. `basis` is `quoted` (the document states it there),
+  `derived` (reasoned from what the document states, with the reasoning) or
+  `inferred` (read from a symbol or pin name with no datasheet read, with the
+  reasoning). An inferred entry is never approved evidence. A finding says
+  whose statement it rests on: "the datasheet requires" only for a quoted
+  entry, "the record, derived from the datasheet," or "the record, inferred
+  from the pin name with no datasheet read," otherwise, and an inferred
+  entry shows in the finding's evidence status.
 - **A record must list every pin.** One that does not is refused, and one bad
   record in the directory refuses the run.
-- **Sign-off.** `reviewed_by`, `reviewed_on`, a revision, and the SHA-256 of
-  the record without the sign-off block. A record with no sign-off, or changed
-  after it was signed, is a draft. A rule that used a draft record cannot
-  pass: its findings stand, its outcome is at best indeterminate, and the
-  report names the draft. The sign-off is a statement by a named engineer, of
-  the same standing as `declared_by` in the configuration; it is not a
-  cryptographic signature.
+- **Sign-off** (A-95). `reviewed_by`, `reviewed_on` (a calendar date,
+  YYYY-MM-DD), a `revision` (a whole number, 1 or more), and
+  `content_sha256`: the SHA-256 of the record without the sign-off block. A
+  sign-off block that is present is complete and well formed, or the record
+  is refused. The sign-off is an attestation by a named engineer, of the same
+  standing as `declared_by` in the configuration. It is not authentication:
+  the digest shows what was signed, not who signed it. **It is the
+  engineer's to give. A tool, or an assistant, that can compute the digest
+  must never write the block.**
+- **Approved, or a draft.** A record is approved evidence only when it has a
+  well-formed sign-off over its present content, every pin's evidence is
+  complete (document, revision, SHA-256, and a page or section), and no pin
+  rests on inference. Otherwise it is a draft, and its status says why: `not
+  signed`, `changed after it was signed`, `2 pin(s) give no SHA-256 of the
+  document`, `3 pin(s) rest on inference from a symbol or pin name`. A draft
+  can raise a finding. It cannot make a subject pass.
 - **Every finding cites the record:** the datasheet location, and the record's
   file, digest and status. The digest is in the finding's fingerprint, so a
   changed record voids an accepted decision that rested on it.
+- **Not in a record:** the rail a pin is expected to be on in this board, or
+  the role the circuit gives it. A record is reusable datasheet evidence; the
+  expected rail is design intent and belongs with the board's declarations.
 - **Not built:** supply dependencies of outputs; family templates; records
   feeding the drive analysis of R-CONN-002 (R-PIN-001 only notes where the
-  library's pin type and the record disagree).
+  library's pin type and the record disagree, and R-CONN-002's result is not
+  corrected by it); a recorded decision on a review lead.
 
 ### R-PIN-001 in detail
 
-- A requirement is checked only against a declaration. A net that is not
-  declared either way contradicts nothing: a supply input on such a net is
-  indeterminate, with the declaration that would settle it, not a failure.
-  (On the first real board that case was a supply pin behind a filter.)
+- **What it is.** Three contradiction checks. It does not establish that a
+  pin is on a net its function permits: a supply input on a declared supply
+  may still be on the wrong supply, and most swapped terminals contradict
+  nothing a record states. On the second real board it would have caught at
+  most one class of the six wiring errors that were corrected.
+- **Supply input against the part's own ground.** A supply input on the same
+  net as a ground pin of the same part is a failure, whatever is declared:
+  there is no voltage across the supply. So is a supply input on a net
+  declared at the same fixed voltage as the net of the part's ground pin. A
+  supply input on a net declared at 0 V is not a failure by itself: a part
+  whose ground pin is on a negative rail is supplied from 0 V.
+- **A ground pin is the part's local reference**, not a statement about board
+  ground. On a net declared at 0 V it is in order. On a net declared at
+  another voltage it is a review lead: a part can work in a shifted reference
+  domain, and an engineer confirms the domain is intended.
+- **An undeclared net contradicts nothing.** A supply input or ground pin on
+  one is indeterminate, with the declaration that would settle it. (On the
+  first real board that case was a supply pin behind a filter.)
+- **The checks are made independently.** A pin that must not be connected is
+  judged whatever else about the part is undecided.
 - It does not judge whether the circuit does what was intended, never infers
   a function from a net name, and never calls a transistor or diode reversed.
-  Two terminals of one part on one net are reported as a review lead, at Low
-  severity, with the words "this can be deliberate".
+  Two terminals of one part on one net are a review lead, with the words
+  "this can be deliberate".
 - A pin on no net is left to R-CONN-004.
 - Where the library types a pin as an input and the record says the part
   drives it itself, the rule notes that a "no source" finding from R-CONN-002
@@ -94,18 +184,29 @@ library part, schema `hwreview.pinrecord/1`, in a directory given with
 
 ### R-LIM-001 in detail
 
+- **The voltage of a net comes only from its declaration** (A-89). The rule
+  never works a voltage out from the parts on a net.
 - **Direct case.** The pin's net has a declared range. Above the limit's
-  maximum, or for an absolute maximum below its minimum, is a failure.
-- **The lower end of a recommended range is not judged.** It is where the
-  part starts to work, not a stress limit, and a rail that can be off does not
-  violate it.
-- **One finding per pin and direction.** A pin beyond its absolute maximum is
-  not reported again against the recommended range.
-- **Pulled-up case.** An `open_drain_output` on a net with no declared voltage
-  that reaches a declared rail through a two-pin resistor is judged at that
-  rail's maximum, because that is where it sits when released. Fitting by
-  variant is not considered (only a part the schematic marks not fitted is
-  left out), and other drivers on the net are not examined.
+  maximum, or for an absolute maximum below its minimum, is a failure. One
+  finding per pin, at the severity of the worst limit broken, naming each.
+- **A pass names what was compared**: `absolute maximum`, `recommended
+  maximum`. Where the pin's record has more than that, the pass carries a
+  note of what was not compared: a transient limit, the lower end of a
+  recommended range.
+- **The lower end of a recommended range is not compared, and that is
+  said.** It is where the part starts to work, not a stress limit, and a rail
+  that can be off does not violate it. Whether the rail is high enough when
+  the part is on needs the off state told apart from the operating state,
+  which a declared range does not do. Until it does, operating-range coverage
+  is incomplete: an always-on supply below the part's minimum is not found.
+- **Pulled-up open-drain output: a review lead.** An `open_drain_output` on a
+  net with no declared voltage, with a two-pin resistor to a rail declared
+  above the pin's absolute maximum, is reported as a lead that names the
+  resistor, the variants that fit it, and what else is on the net. It is
+  never a failure and never a pass: a second resistor to ground makes a
+  divider, another driver may hold the net, and the resistor may not be
+  fitted. A resistor no variant fits raises nothing. The engineer settles it
+  by declaring the net's range, which the direct case then judges.
 - **Not judged:** transients, sequencing, the unpowered state, a limit that
   applies only in a state, a limit referred to a pin that is not on a 0 V
   net.
@@ -114,13 +215,22 @@ library part, schema `hwreview.pinrecord/1`, in a directory given with
 
 - The pin list comes from the EDIF export's library cells, which list every
   pin of every part. A CSV connectivity report cannot support the rule.
-- **Two cases need no record and no pin type**, and are Medium failures. A
-  part with no pin on any net is not connected to anything. A two-pin part
-  that is not a connector, with one pin on no net, does nothing with one
-  terminal open, whatever it is. On the second real board these were an LED
-  placed and never wired, and a capacitor with one pin open. A part that is
-  on no net by design (a jumper shunt) belongs in
-  `ignore_unconnected_prefixes`. Where a record exists it decides instead.
+- **A missing pin list is not "no pins on no net"** (A-90). A part the EDIF
+  export lists no pins for, a part with an empty pin list, and a part whose
+  pins the two exports disagree about (a pin on a net in one and not in the
+  other, or on a net in the netlist and absent from the EDIF pin list) are
+  each indeterminate.
+- **Without a record nothing is a failure** (A-93). Two cases are review
+  leads, each with the variants that fit the part: a part with no pin on any
+  net, and a two-pin part that is not a connector with one pin on no net. On
+  the second real board these were an LED placed and never wired, and a
+  capacitor with one pin open. They are true of the drawing; whether they are
+  a defect depends on fitting and intent, and a prefix does not establish
+  either. A part no variant fits is not judged. A part that is on no net by
+  design (a jumper shunt) belongs in `ignore_unconnected_prefixes`.
+- **With a record**, a pin that must be connected and is on no net is a High
+  failure, and the finding says which variants fit the part. A part no
+  variant fits is not judged.
 - The pin's electrical type is not used. The exports give a type only to a
   pin that is on a net, so a rule that flagged "input or I/O pins on no net"
   could not tell them from passive ones.
@@ -300,15 +410,27 @@ result, so the evidence of every finding quotes the parameter text it used.
   holds for its own ambient, temperature rise and test mounting. It can show
   a FINDING (the current is above it) and cannot show that this board is
   within limits. L-2 is OK only with a limit an engineer has reviewed for the
-  application, `intent.inductor_rms_limit_a` with `reviewed_by`, whose value
-  is the one compared. A limit above the part's rated RMS current, or above
-  the typical heat figure when no rating is on record, is set aside.
+  application, `intent.inductor_rms_limit_a`, whose value is the one
+  compared. The entry names its reviewer (`reviewed_by`), the review it rests
+  on (`evidence`) and the stage conditions that review covers (`conditions`:
+  ambient, mounting, losses); a name beside a number is not a review (round
+  14, point 6). A limit above the part's rated RMS current, or above the
+  typical heat figure when no rating is on record, is set aside. Comparing
+  the limit with a datasheet or typical figure is a plausibility check, not
+  proof of a contradiction.
 - **A gate-charge maximum bounds the stage only when its conditions cover
   it** (A-85): the gate voltage, drain voltage and drain current it was taken
   at must each be on record and at or above the stage's highest drive
   voltage, maximum input voltage and worst-case peak current. Otherwise Q-2
-  is VERIFY and says which condition is missing or short. How gate charge
-  changes with temperature is not on record and not judged.
+  is VERIFY and says which condition is missing or short. Two more things are
+  needed for OK (round 14, A-92). The peak current the test current is
+  compared with must itself be bounded: without a guaranteed frequency and an
+  inductance bound over the current excursion it is an estimate, and a test
+  current above an estimate establishes nothing. And three covered test
+  conditions are not a guaranteed envelope: the record must carry
+  `guaranteed_envelope`, a reviewed statement (`reviewed_by`, `evidence`,
+  `conditions`) that the maximum is guaranteed over the stage's operating
+  conditions, temperature included. Without it Q-2 stays at VERIFY.
 - **Capacitor ripple is never called within limits** (A-62, A-68, A-74). The
   current in one capacitor of a parallel bank is not bounded by the total:
   between branches of opposite reactance a circulating current can exceed
@@ -353,3 +475,38 @@ result, so the evidence of every finding quotes the parameter text it used.
   one topology (synchronous buck with a shunt). The stage description is
   written by hand from the netlist; it is not yet generated or cross-checked
   against the design file.
+
+## Review round 14 findings, fixed in 1B-2026-11-30-d6
+
+Round 14 was the first external review of the pin records, the three pin
+rules and the layout-directive readers. Each finding was reproduced against
+the round 14 snapshot before it was changed; tests are in class `Round14`.
+Rows marked "own probe" are gaps of the same pattern that our own probes
+found after the first fix.
+
+| # | Defect | Fix |
+| --- | --- | --- |
+| A-86 | A draft record made its rule indeterminate, but each subject the rule examined still counted as passed, so a draft could close a finding in all three rules: by changing a limit, a role, or `must_connect` to `may_be_unused` | A subject passes only on an approved record matched to an established part. Otherwise it is left unjudged, which cannot close a finding. Failures on a draft are kept and carry their evidence status. Register tests run signed failure, then a draft "fix" (stays open), then a signed fix (closes), for each rule |
+| A-87 | A record matched on the BOM's part number alone: a library parameter naming another part, and the same part number from another manufacturer, were ignored | Identity is every statement the inputs make, each with its source; one statement the record does not name means no match. Manufacturer is matched where stated. Missing evidence makes a provisional match, not an approved one |
+| A-87, own probe | Only five fixed parameter names were read, so an alternate under `Manufacturer Part Number 2` was not seen | Part-number parameters are recognised by the shape of their name, with any number, each paired with the manufacturer parameter of the same number |
+| A-88 | A limit written `max_volts` was accepted as a signed limit with no upper end, and the pin passed | Unknown keys are refused at every level; a limit states both ends, each a number or null |
+| A-89 | An open-drain output was judged at the rail its pull-up goes to: a divider giving 0.36 V was reported as 36 V on a 6.5 V pin, and a pull-up not fitted still failed | A net's voltage comes only from its declaration. The pull-up case is a review lead with the resistor's fitting and what else is on the net; never a failure, never a pass |
+| A-90 | A part missing from the EDIF pin list was passed over, and the rule passed | Missing, empty (own probe) or disputed pin lists are indeterminate |
+| A-91 | The resistance reader took `10 K` as 10 kilohm and `4.7 M` as 4.7 megohm, though the value comparison treats a capital letter written apart as possibly a tolerance grade | `bom.read_quantity`: one reading of one quantity under the comparison's rules. `parse_resistance` uses it |
+| A-92 | Q-2 was OK with the gate charge taken at 13 A against a 12.6 A peak that was itself an estimate | Q-2 needs the peak current bounded and a reviewed `guaranteed_envelope`; see the buck section |
+| A-93 | A capacitor marked not fitted, with one pin open, was a Medium finding that "it does nothing" | Record-free cases are review leads with fitting by variant; a part no variant fits is not judged |
+| A-94 | Any four-line block after the nets was read as a layout directive, including one holding node references | The text must be a layout rule: a name, then settings in square brackets. Anything else is refused. The EDIF `Rule` property is held to the same grammar. See `design_schema.md` |
+| A-95 | A sign-off with no revision and `reviewed_on` "not-a-date" counted as signed | A sign-off is complete and well formed or the record is refused; a stale digest is a draft, tested separately |
+| R-PIN-001 | A supply input marked must-not-connect on an undeclared net went indeterminate before the connection was examined; a ground pin off 0 V was a failure | Checks are independent; the contradictory record is refused; ground is a local reference and off 0 V is a lead |
+
+Rulings applied: item f (A-91); point 6 (a reviewed limit states its evidence
+and conditions); point 7 (no Q-2 OK without a guaranteed envelope); the
+departures table for pin records (digest as an inventory check, fallback only
+for absence, derived evidence names its source, inference is draft, the
+sign-off is an attestation and never written by a tool or assistant).
+
+Not done, and said so: the off state told apart from the operating state
+(R-LIM-001 recommended minimum); limits in a shifted reference domain;
+competing drivers and dividers are named in a lead, not solved; a recorded
+decision on a review lead; the expected rail of a pin as design intent.
+

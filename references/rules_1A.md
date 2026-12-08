@@ -373,3 +373,38 @@ A-83); A-79, A-81 and A-76 partly closed (remainders A-84 and A-85, in
 `rules_1B.md`). It found no wrong pass on real data within a rule's scope,
 and ruled that the exit criteria are a gate on the trustworthiness of what 1A
 claims, not a measure of what the tool is useful for.
+
+## Review round 14: no frozen rule changed
+
+Round 14 (on `1A-2026-11-30-r10`) closed A-82, A-83, A-53, A-55, A-64, A-71,
+A-77 and A-79 for the frozen rules, and found no new defect in them: no wrong
+numeric pass in R-BOM-003 and no unsupported part parameter from the EDIF
+reader. The baseline stays `1A-2026-11-30-r10`; every frozen rule keeps its
+version. Its new findings (A-86 to A-95) are in the draft rules, the buck
+trial and the parser, and are recorded in `rules_1B.md`.
+
+Three things outside the rules changed, for every run:
+
+- **The parser reads only a layout rule as a layout directive** (A-94). See
+  `design_schema.md`. A raw export that carries directives of the known
+  grammar is read as before; one that carries anything else in their place is
+  refused.
+- **The report** puts High-severity findings first, whatever they are about,
+  then the groups (point 9). Low-severity near-duplicate net names from
+  R-NAME-001 (names that differ by one inserted digit) are listed under
+  "Review leads". The rule, its findings and their decisions in the register
+  are unchanged; only where the report lists them.
+- **What "subjects judged" counts** is beside the layer table (point 4):
+  R-BOM-003 states how many subjects had their nominal value compared and how
+  many had part-name text compared. The counts were in the rule's reason
+  already; they are now data in the run as well.
+
+Exit criteria after round 14: criterion 1 not accepted (same-saved-state raw
+reconciliation, the EDIF identifier clause, and the directive grammar, now
+narrowed); criterion 2 accepted with conditions, for the frozen rules only;
+criterion 3 accepted for the frozen rules. Reliance on layer 1 passes is not
+lifted: the remaining gate is acceptance of a raw baseline and the parser. A
+raw run counts toward criterion 1 with its raw hashes, the parser version,
+evidence for the directive grammar, matching pin inventory and connectivity,
+and an explanation of any directive difference.
+

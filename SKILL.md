@@ -9,10 +9,12 @@ description: >-
   waivers or determinations on review findings. Three layers: consistency
   (connectivity, logic-input sources, net naming, netlist-to-BOM agreement,
   variants, option groups: 15 frozen rules), ratings against operating
-  conditions the engineer declares (capacitor voltage derating, I2C pull-ups:
-  2 draft rules), and a trial of design calculations from datasheet values
-  (one buck controller). It does NOT yet check pin functions, logic levels,
-  sourcing, MTBF or EMI; every report lists what is not checked and the review
+  conditions the engineer declares and pin checks from reviewed pin records
+  (capacitor voltage derating, I2C pull-ups, pin-record contradictions, pin
+  voltage limits, pins on no net: 5 draft rules), and a trial of design
+  calculations from datasheet values (one buck controller). It does NOT
+  establish that each pin is on a net its function permits, and does NOT yet
+  check logic levels, sourcing, MTBF or EMI; every report lists what is not checked and the review
   that covers it.
 ---
 
@@ -179,7 +181,10 @@ Every entry must name something in the design, or the run stops (exit 3).
   `passive_value_prefixes` a quantity here (`"Y": "Hz"`), or a value written
   without its unit cannot be compared.
 - Pin records are not configuration: they are given with `--pin-records DIR`, one reviewed JSON file per
-  library part. See "Pin records" in `references/rules_1B.md`.
+  library part. See "Pin records" in `references/rules_1B.md`. You may draft a record from a datasheet you
+  have read, in a file marked as a draft, with `basis` set truthfully (`inferred` for anything read from a
+  symbol or pin name). **Never write a record's `sign_off` block, and never compute its digest into one:**
+  the sign-off is the engineer's approval. A draft can raise a finding; it cannot make anything pass.
 - `value_metadata_tokens` (default none): single words that are descriptive
   in the value field of a numeric part on this board, such as a package code
   (`0402`) or a mark (`AEC-Q200`). Any other text after a value leaves the
@@ -412,16 +417,16 @@ reviewed defects; every rule version change is recorded):
 5. fix closure follows the lifecycle rule above;
 6. the coverage matrix is populated.
 
-Status: review rounds 4 to 6 accepted criteria 4, 5 and 6. Review round 13
-(on `1A-2026-11-30-r9`) closed A-78, did **not** accept criteria 1, 2 or 3,
-and raised A-82 (value comparison) and A-83 (EDIF property identity) against
-the frozen rules. Those, its rulings on points 1 to 4 and its build-now item
-on R-BOM-002 are in `1A-2026-11-30-r10` and await re-review. Criterion 1 also
+Status: review rounds 4 to 6 accepted criteria 4, 5 and 6. Review round 14
+(on `1A-2026-11-30-r10`) closed A-82 and A-83, found no new defect in the
+frozen rules, **accepted criterion 3** for them, **accepted criterion 2 with
+conditions** for them, and did **not** accept criterion 1. Criterion 1 still
 needs a reconciliation of raw exports taken from one saved project state,
-kept with their hashes and an explanation of any discrepancy; readers that
-accept the layout directives a real export carries; and the EDIF 2 0 0 clause
-on identifier case. Reliance on layer 1 passes is **not lifted**: the tool
-runs as an evidence-gathering pilot whose results are checked independently.
+kept with their hashes and an explanation of any discrepancy; the EDIF 2 0 0
+clause on identifier case; and acceptance of the layout-directive grammar,
+which round 14 found too wide (A-94) and which is now narrowed. A raw run can
+count toward it. Reliance on layer 1 passes is **not lifted**: the tool runs
+as an evidence-gathering pilot whose results are checked independently.
 Layers 2 and 3 are exploratory. Read each layer's own outcome in the report's
 "Outcome by layer" table, not the run's single label.
 
@@ -431,12 +436,29 @@ looked for. A pass from the consistency rules means those checks passed. It
 does not establish correct pin functions, safe pin voltages or the intended
 option selection.
 
-Built since, as draft rules in layer 2 and **not yet reviewed externally**:
-reviewed pin records (`--pin-records`), R-PIN-001 (each pin on a net its
-datasheet role allows), R-LIM-001 (pin voltage limits against the declared
-rails) and R-CONN-004 (pins on no net); and readers that accept the layout
-directives a real export carries. They judge only parts that have a record,
-say how many do, and cannot pass on a record nobody has signed. See
-`references/rules_1B.md`. Still proposals: the intended option of an option
-group, an off-board pull-up, and a bus switch in an I2C line.
+Built since, as draft rules in layer 2: reviewed pin records
+(`--pin-records`), R-PIN-001 (pin-record contradictions), R-LIM-001 (pin
+voltage limits against the declared rails) and R-CONN-004 (pins on no net);
+and readers that accept the layout directives a real export carries. Review
+round 14 was their first external review. It accepted each **with changes**,
+raised A-86 to A-95 against them, and those changes are made
+(`1B-2026-11-30-d6`); they await re-review and are **not accepted for
+reliance**. What they may claim:
+
+- R-PIN-001 and R-LIM-001 judge only parts that have a pin record. R-CONN-004
+  lists every pin on no net, and judges it against a record where there is
+  one; without a record it gives review leads, not findings.
+- A result is a **failure** (a stated requirement contradicted), a **review
+  lead** (something to read, which can be deliberate) or a **pass**. A pass
+  is given only on an approved record matched to an established part. On a
+  draft record a subject is left unjudged, so a draft cannot close a finding.
+- A finding shows its **evidence status** beside its severity. A High finding
+  on a draft record is still to be acted on; it is not yet approved evidence.
+- The report says three things apart: how mature the rules are, what stands
+  behind the records, and how many parts the records reach. Parts with no
+  record, and requirements the rules do not model, were not checked.
+
+See `references/rules_1B.md`. Accepted by the reviewer to build, not yet
+built: the intended option of an option group (a change to a frozen rule, so
+a new baseline), an off-board pull-up, and a bus switch in an I2C line.
 

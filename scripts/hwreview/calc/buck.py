@@ -270,6 +270,11 @@ def rejected_bounds(ctrl: dict, ind: dict, net: dict, intent: dict | None = None
             out.append(("intent", "inductor_rms_limit_a", "is not a finite positive number"))
         elif not (isinstance(limit.get("reviewed_by"), str) and limit["reviewed_by"].strip()):
             out.append(("intent", "inductor_rms_limit_a", "does not name the engineer who reviewed it (reviewed_by)"))
+        elif not all(isinstance(limit.get(k), str) and limit[k].strip() for k in ("evidence", "conditions")):
+            # A name beside a number is not a review: the limit says what it rests on and which
+            # stage conditions (ambient, mounting, losses) it was reviewed for (round 14, point 6).
+            out.append(("intent", "inductor_rms_limit_a", "does not give the review it rests on and the stage conditions "
+                                                          "that review covers (evidence, conditions)"))
         elif usable_rating is not None and number(limit) > usable_rating:
             out.append(("intent", "inductor_rms_limit_a",
                         f"{number(limit):g} A is above the part's rated RMS current ({usable_rating:g} A)"))
@@ -689,6 +694,22 @@ def review(p: dict) -> list[Check]:
             qg_gaps.append(f"the {what} it was taken at is not on record")
         elif have < need:
             qg_gaps.append(f"it was taken at a {what} of {have:g} {unit}, below the {need:g} {unit} of this stage")
+    # The drain current the charge must cover is this stage's peak current. When that peak is an
+    # estimate (no guaranteed frequency, or no inductance bound over the current excursion), a
+    # test current above the estimate establishes nothing: the check inherits the uncertainty of
+    # the figure it is compared with (A-92).
+    if not ripple_bounded:
+        qg_gaps.append(f"the peak drain current of this stage ({i_peak_load:.1f} A) is an estimate, not a bound, so the "
+                       "current the gate charge must cover is not established")
+    # Three test conditions at or above the stage's do not make a guaranteed envelope: the
+    # charge also moves with temperature, and whether the maximum on record is guaranteed over
+    # the stage's range is a statement only the part's manufacturer evidence supports. OK needs
+    # that statement reviewed and on record; without it the check stays at VERIFY (round 14).
+    envelope = fet["qg_c"].get("guaranteed_envelope")
+    if not (isinstance(envelope, dict) and all(isinstance(envelope.get(k), str) and envelope[k].strip()
+                                               for k in ("reviewed_by", "evidence", "conditions"))):
+        qg_gaps.append("no reviewed statement is on record that the maximum is guaranteed over this stage's operating "
+                       "conditions, temperature included (guaranteed_envelope: reviewed_by, evidence, conditions)")
     qg_applicable = not qg_gaps
     checks.append(Check(
         "Q-2", "Gate-drive current",
@@ -704,7 +725,8 @@ def review(p: dict) -> list[Check]:
          ("Conditions the gate charge must cover", f"{drive_max:g} V gate, {vin_max:g} V drain, {i_peak_load:.1f} A drain current")],
         ["Igate = 2 x Qg x fsw, with the maximum gate charge on record",
          "The maximum bounds this stage when it was taken at a gate voltage, drain voltage and drain current each at or "
-         "above the stage's; its change with temperature is not on record and not judged",
+         "above the stage's bounded figures, and a reviewed statement on record says it is guaranteed over the stage's "
+         "operating conditions, temperature included",
          fet["qg_c"]["source"], ctrl["ivcc_max_a"]["source"],
          ctrl["vcc_v"]["source"] if not vccx else net["vccx_rail_v"]["source"]],
     ))

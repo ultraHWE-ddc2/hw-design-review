@@ -1,6 +1,6 @@
 {
   "schema": "hwreview.pinrecord/1",
-  "_comment": "An example pin record. The part is invented. A real record is written from the datasheet, pin by pin, and signed by the engineer who checked it.",
+  "_comment": "An example pin record. The part, the datasheet and the engineer are invented, and the document digest is a placeholder. A real record is written from the datasheet, pin by pin, and signed by the engineer who checked it. The sign-off block is the engineer's approval: a tool or an assistant must never write one for a real record.",
   "identity": {
     "library_name": "Example.IntLib",
     "library_reference": "LDO-EXAMPLE",
@@ -108,7 +108,10 @@
         "document": "Example LDO datasheet",
         "revision": "C",
         "basis": "derived",
-        "reasoning": "the pin table lists the pin as NC and gives no connection requirement"
+        "reasoning": "the pin table lists the pin as NC and gives no connection requirement",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "page": "4",
+        "section": "5 pin functions"
       }
     }
   ],
@@ -116,6 +119,6 @@
     "reviewed_by": "A. Engineer",
     "reviewed_on": "2026-12-07",
     "revision": 1,
-    "content_sha256": "83d08c4cea5c7ac5d90f16866db5e40e4828b7393161c6fadb8dd55db259b3bb"
+    "content_sha256": "346b59d3f382fc69d5e7a13fb543098a11b0875709130f7ead47cfb8d37473ed"
   }
 }

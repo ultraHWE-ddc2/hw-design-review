@@ -47,7 +47,15 @@ code from the inputs, so identical inputs give identical results.
 #: function), R-LIM-001 (pin voltage limits against declared rails) and R-CONN-004 (pins on no net); and
 #: readers that accept layout directives on a net in raw exports. Draft ruleset 1B-2026-11-30-d5; the frozen
 #: rules are unchanged (1A-2026-11-30-r10).
-__version__ = "0.14.0"
+#: 0.15.0: review round 14 (A-86 to A-95), the first external review of the pin records and pin rules. A
+#: subject passes only on an approved record matched to an established part, so a draft cannot close a
+#: finding; a record is matched on every statement of the part's identity; every key of a record is
+#: checked and a sign-off is well formed or refused; observations that contradict no requirement are review
+#: leads, not findings; a resistance is read under the value comparison's ambiguity rules; a gate-charge
+#: bound needs a bounded current and a reviewed envelope; only a layout rule is read as a layout directive;
+#: the report puts High findings first and says what stands behind each. Draft ruleset 1B-2026-11-30-d6;
+#: the frozen rules are unchanged (1A-2026-11-30-r10).
+__version__ = "0.15.0"
 
 #: Schema identifier every typed design file must declare.
 SCHEMA_DESIGN = "hwreview.design/1"

@@ -273,6 +273,8 @@ class ValueAgreement(_AttributeAgreement):
         named = len(ev.evaluated) - numeric
         coverage = (f"nominal value compared for {numeric} subject(s); part-name text compared for {named} subject(s), "
                     "whose nominal values are not compared") if ev.evaluated else ""
+        if ev.evaluated:
+            ev.coverage = {"nominal value compared": numeric, "part-name text compared (nominal value not compared)": named}
         # Identical text that is not a value, on a part class declared numeric, is undecided (round
         # 12, point 1). On a board whose value field holds part numbers that is every resistor and
         # capacitor, and the remedy is a declaration, so the rule says which one.

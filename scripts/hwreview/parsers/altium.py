@@ -95,6 +95,7 @@ from typing import Any
 from .. import SCHEMA_DESIGN, __version__
 from ..config import natural_key
 from ..edif import EdifError, read_altium_edif
+from ..layoutrules import parse_layout_rule, unverified_families
 
 PARSER_ID = "hwreview.parsers.altium"
 
@@ -190,7 +191,14 @@ def parse_protel(text: str) -> ProtelNetlist:
             # exactly four lines after the nets: '{', the net's name, the rule text, '}'. Only
             # that shape is read. It carries no connectivity.
             body = [ln.strip() for ln in lines[i + 1:i + 4]]
-            if len(body) == 3 and body[2] == "}" and body[0] and body[1] and body[0] not in "{}[]()" and body[1] not in "{}[]()":
+            shaped = len(body) == 3 and body[2] == "}" and body[0] and body[1] and body[0] not in "{}[]()" and body[1] not in "{}[]()"
+            if shaped and parse_layout_rule(body[1]) is None:
+                # Four lines of the right shape whose text is not a layout rule: node references,
+                # free text. The block is not read past because it looks like a directive (A-94).
+                problems.append(f"line {i + 1}: the text of this block is not a layout rule (a rule name, then its settings "
+                                f"in square brackets, as in 'Length Constraint [Max Length = 50mm]'): {body[1][:40]!r}")
+                i += 4
+            elif shaped:
                 result.directives.append((body[0], body[1], i + 1))
                 i += 4
             else:
@@ -723,8 +731,14 @@ def _layout_directives(from_netlist: list[tuple[str, str, int]],
 
     The directives are read so that a raw export can be used as exported. They
     are not evaluated: no rule looks at a net class or a layout rule. The two
-    exports are compared, and a difference is recorded, because it means they
-    were not written from one project state.
+    exports are compared and a difference is recorded. A difference is a
+    discrepancy in the baseline, to be explained before the baseline is
+    accepted. It is not a connectivity failure, and it does not by itself show
+    that the files come from different saved states: the two exporters may
+    write the same rules differently (review round 14).
+
+    A rule of the right shape whose family has not been seen in a real export
+    is listed under ``unverified_families``.
     """
     if not from_netlist and not from_edif:
         return None
@@ -735,6 +749,10 @@ def _layout_directives(from_netlist: list[tuple[str, str, int]],
         record["edif"] = [{"net": net, kind: text} for net, kind, text, _line in sorted(from_edif, key=lambda d: (d[0], d[1], d[2]))]
         record["exports_agree"] = netlist_rules == edif_rules
     record["nets"] = sorted({net for net, _t, _l in from_netlist} | {net for net, _k, _t, _l in (from_edif or [])})
+    unverified = unverified_families([text for _n, text, _l in from_netlist]
+                                     + [text for _n, kind, text, _l in (from_edif or []) if kind == "rule"])
+    if unverified:  # absent when empty, so a design file derived before this key existed still verifies
+        record["unverified_families"] = unverified
     return record
 
 

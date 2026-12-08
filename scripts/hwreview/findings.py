@@ -97,6 +97,10 @@ class Finding:
     #: mismatch; the finding closes only when a passing run verifies every one (A-46).
     obligations: list[str] = field(default_factory=list)
     history: list[dict[str, Any]] = field(default_factory=list)
+    #: What stands behind the evidence a draft rule used, when the rule says ("approved pin
+    #: record", "DRAFT pin record"). Shown beside the severity: how serious a finding is and how
+    #: far its evidence has been approved are separate things (round 14).
+    evidence_status: str = ""
 
     @property
     def is_open(self) -> bool:
@@ -129,6 +133,7 @@ class Finding:
             "not_reverified": self.not_reverified,
             "obligations": list(self.obligations),
             "history": self.history,
+            "evidence_status": self.evidence_status,
         }
 
     @classmethod
@@ -148,6 +153,7 @@ class Finding:
             not_reverified=d.get("not_reverified", ""),
             obligations=list(d.get("obligations", [d["aspect"]] if d.get("aspect") else [])),
             history=d.get("history", []),
+            evidence_status=d.get("evidence_status", ""),
         )
 
 
@@ -324,6 +330,7 @@ class Register:
             first_seen=run_ref,
             last_seen=run_ref,
             history=[{"run": run_ref, "event": "opened"}],
+            evidence_status=str(result.context.get("evidence_status", "")),
         )
         self.findings[finding_id] = finding
         return finding
@@ -353,6 +360,7 @@ class Register:
         if aspect and aspect not in finding.obligations:  # accumulate; never overwrite an unresolved obligation
             finding.obligations.append(aspect)
         finding.evidence = [e.to_dict() for e in result.evidence]
+        finding.evidence_status = str(result.context.get("evidence_status", ""))
         finding.last_seen = run_ref
         finding.not_reverified = ""
 
