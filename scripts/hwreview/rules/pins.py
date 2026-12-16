@@ -39,6 +39,7 @@ Draft: not accepted by external review.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Iterable
 
 from ..config import natural_key, refdes_prefix
@@ -110,6 +111,89 @@ def _pin_label(ref: str, pin: RecordPin) -> str:
     return f"{ref}.{pin.number}" + (f" ({pin.name})" if pin.name else "")
 
 
+def _raise(ev: RuleEvaluation, fitting: "Fitting", ref: str, subject: str, message: str, severity: Severity,
+           evidence: list[Evidence], context: dict) -> None:
+    """Raise a finding on a pin, when some variant is established to fit the part.
+
+    A finding says a build has a defect. Where no variant is established to
+    fit the part, the same observation is made as an indeterminate result
+    that says why it is not a finding (A-100, and the same pattern in the
+    other two pin rules, found by our own probe).
+    """
+    if fitting.established(ref):
+        ev.fail(subject, message, severity, evidence, context)
+    else:
+        ev.indeterminate(subject, f"{message}. Not raised as a finding: whether any variant fits the part is not "
+                                  f"established ({fitting.describe(ref)})", evidence,
+                         {**context, "case": "fitting not established"})
+
+
+def _no_build(ev: RuleEvaluation, fitting: "Fitting", ref: str) -> bool:
+    """Leave a part no variant fits unjudged, and say so. True when the part was left out."""
+    if not fitting.never_fitted(ref):
+        return False
+    ev.skip(f"refdes:{ref}", f"no variant fits the part ({fitting.describe(ref)}): its pins are not judged")
+    return True
+
+
+def _endpoint(limit: PinLimit, end: str) -> str:
+    """One end of one limit, as the aspect a pass verifies and a finding is about.
+
+    It names the limit itself: kind, end, value and reference pin. A finding
+    that 36 V exceeds a 30 V maximum is closed by a run that compared against
+    that 30 V maximum and found it kept. A record changed to say 40 V, or to
+    give no upper end, verifies another aspect or none: the requirement was
+    changed, not met, and the finding stays open until someone records that
+    decision (review round 15, A-97).
+    """
+    value = limit.max_v if end == "upper" else limit.min_v
+    word = "absolute maximum" if limit.kind == "absolute_maximum" else "recommended range"
+    return f"{word}, {end} limit {value:g} V against pin {limit.reference}"
+
+
+#: What a pass on a pin of R-CONN-004 verifies when the pin is wired: only that a pin of another part is on
+#: its net. Not what the pin is wired to.
+CONNECTED = "connected to another part"
+#: And what it verifies when the pin is open and the record allows that. A different aspect on purpose: a
+#: finding that a pin must be connected is not closed by a record changed to say it need not be.
+OPEN_ALLOWED = "open pin allowed by the record"
+
+
+@dataclass(frozen=True)
+class SupplyRequirement:
+    """What a record states that makes zero volts across a supply input a violation, if it states it."""
+
+    established: bool
+    reason: str = ""  # why not, when it is not
+    reference: str | None = None  # the pin the supply's operating voltage is measured against
+    limit: PinLimit | None = None  # the recommended range that applies always and has a minimum above zero
+
+
+def supply_requirement(pin: RecordPin) -> SupplyRequirement:
+    """Whether the record says this supply input needs a voltage at all times, and against which pin.
+
+    A supply input on its reference's net is a contradiction only if the
+    record says the pin must be connected, gives it a recommended minimum
+    above zero that applies always, and refers that minimum to one pin. A pin
+    the datasheet lets you ground when its block is unused, or one whose
+    range depends on a mode, states no such requirement; and a part can have
+    more than one ground pin, so "the part's ground" is not a reference
+    (review round 15, A-101).
+    """
+    if pin.connection == "state_dependent":
+        return SupplyRequirement(False, f"the record makes this pin's connection depend on: {pin.condition}")
+    if pin.connection != "must_connect":
+        return SupplyRequirement(False, "the record lets this pin be left unused")
+    always = [l for l in pin.limits if l.kind == "recommended" and l.duration == "continuous"
+              and l.applies_when.strip().casefold() == "always" and l.min_v is not None and l.min_v > 0]
+    if not always:
+        return SupplyRequirement(False, "the record states no minimum operating voltage for it that applies always")
+    if len({l.reference for l in always}) != 1:
+        return SupplyRequirement(False, "the record refers its operating voltage to more than one pin")
+    limit = min(always, key=lambda l: l.min_v)
+    return SupplyRequirement(True, "", limit.reference, limit)
+
+
 class Fitting:
     """Which variants fit a part, from the BOMs (or, with no BOM, the schematic's own attribute).
 
@@ -132,12 +216,41 @@ class Fitting:
             (unknown if state is None else absent if state else fitted).append(variant)
         return fitted, absent, unknown
 
+    def established(self, ref: str) -> bool:
+        """Some variant fits the part, by an established statement. Unknown fitting is not that (A-100)."""
+        if not self._states:
+            return self._design.components[ref].dnp is False
+        return bool(self.of(ref)[0])
+
     def never_fitted(self, ref: str) -> bool:
         """Every variant leaves the part out, by an established statement."""
         if not self._states:
             return self._design.components[ref].dnp is True
         fitted, _absent, unknown = self.of(ref)
         return not fitted and not unknown
+
+    def company(self, ref: str, others: Iterable[str]) -> tuple[list[str], list[str]]:
+        """Builds that fit ``ref`` and none of ``others``, and builds that fit ``ref`` where that is not known.
+
+        A pin is connected to another part in a build only when the build has
+        that part. Two lists of variant names are returned: the builds in
+        which every part of ``others`` is established as not fitted, and the
+        builds in which none is established as fitted and at least one is of
+        unknown fitting. A build that is not established to fit ``ref`` is in
+        neither (own probe of the A-96 and A-100 fixes).
+        """
+        others = sorted(set(others))
+        states = self._states or [("the design as drawn", {r: self._design.components[r].dnp for r in [ref, *others]})]
+        absent: list[str] = []
+        unknown: list[str] = []
+        for variant, state in states:
+            if state.get(ref) is not False:
+                continue
+            theirs = [state.get(other) for other in others]
+            if any(fitting is False for fitting in theirs):
+                continue
+            (unknown if any(fitting is None for fitting in theirs) else absent).append(variant)
+        return absent, unknown
 
     def describe(self, ref: str) -> str:
         if not self._states:
@@ -156,12 +269,15 @@ class Fitting:
 
 class PinFunction(Rule):
     rule_id = "R-PIN-001"
-    version = "0.2.0"
+    version = "0.3.0"
     title = "Pin-record contradictions: supply, ground and do-not-connect pins"
     description = (
-        "For every part with a pin record, three contradiction checks. (1) A supply input on the same net as the "
-        "part's own ground pin, or on a net declared at the same fixed voltage as that ground pin's net, is a High "
-        "failure: there is no voltage across the supply. (2) A pin the datasheet says must not be connected, sharing "
+        "For every part with a pin record, three contradiction checks. (1) A supply input that the record says "
+        "must be connected and needs a voltage at all times (a recommended minimum above zero that applies always, "
+        "referred to one pin), on the same net as that reference pin or on a net declared at the same fixed voltage "
+        "as its net, is a High failure: there is no voltage across the supply. A supply input the record lets be "
+        "unused, makes state-dependent, or gives no always-applicable minimum is not judged this way; on the net of "
+        "one of the part's ground pins it is indeterminate. (2) A pin the datasheet says must not be connected, sharing "
         "its net with another pin, is a High failure. (3) A ground pin on a net declared at 0 V is in order; on a "
         "net declared at another voltage it is a review lead, not a failure, because a part can work in a shifted "
         "reference domain. A pin on a net that is not declared is indeterminate: an undeclared net contradicts "
@@ -185,17 +301,15 @@ class PinFunction(Rule):
         supplies = {s.net for s in config.supply_nets}
         rails = config.rail_voltages.by_net if config.rail_voltages is not None else {}
         net_of = design.net_of_pin
+        fitting = Fitting(inputs)
         coverage = Coverage()
         for ref in sorted(design.components, key=natural_key):
             part = matches[ref]
             coverage.add(part)
             record = part.record
-            if record is None:
+            if record is None or _no_build(ev, fitting, ref):
                 continue
             library_types = {p.number: p.type for p in design.components[ref].pins}
-            # The part's own reference: its ground pins that are on a net.
-            grounds = [(p, net_of[(ref, p.number)]) for p in record.pins.values()
-                       if p.role == "ground" and (ref, p.number) in net_of]
             terminals_on: dict[str, list[RecordPin]] = {}
             for number in sorted(record.pins, key=natural_key):
                 pin = record.pins[number]
@@ -213,44 +327,48 @@ class PinFunction(Rule):
                 declared = rails.get(net)
                 status = {"evidence_status": _status(part, pin)}
                 if pin.role == "supply_input":
-                    shared = [g for g, g_net in grounds if g_net == net]
-                    level = [(g, g_net) for g, g_net in grounds
-                             if declared is not None and g_net in rails and g_net != net
-                             and declared.min_v == declared.max_v == rails[g_net].min_v == rails[g_net].max_v]
-                    if shared:
+                    need = supply_requirement(pin)
+                    reference = record.pins.get(need.reference) if need.reference else None
+                    reference_net = net_of.get((ref, reference.number)) if reference is not None else None
+                    same_net = reference is not None and reference_net == net
+                    level = (reference_net is not None and not same_net and declared is not None and reference_net in rails
+                             and declared.min_v == declared.max_v == rails[reference_net].min_v == rails[reference_net].max_v)
+                    beside = [g for g in record.pins.values() if g.role == "ground" and net_of.get((ref, g.number)) == net]
+                    if need.established and (same_net or level):
                         failed = True
-                        ev.fail(subject, f"{label} is a supply input, and it is on the same net ({net}) as the part's own "
-                                         f"ground pin {_pin_label(ref, shared[0])}: there is no voltage across the supply",
-                                Severity.HIGH,
-                                [netlist_evidence(design, f"net {net}", f"{ref}.{number} and {ref}.{shared[0].number} are on this net"),
-                                 record_evidence(record, pin, "role supply_input"),
-                                 record_evidence(record, shared[0], "role ground")],
-                                {"net": net, "aspect": "supply against own ground", "ground_pin": shared[0].number, **status})
-                    elif level:
-                        ground, ground_net = level[0]
-                        failed = True
-                        ev.fail(subject, f"{label} is a supply input on net {net}, declared at {declared.min_v:g} V, and the "
-                                         f"part's ground pin {_pin_label(ref, ground)} is on net {ground_net}, declared at "
-                                         "the same voltage: as declared, there is no voltage across the supply", Severity.HIGH,
+                        where = (f"both are on net {net}" if same_net else
+                                 f"net {net} and net {reference_net} are both declared at {declared.min_v:g} V")
+                        _raise(ev, fitting, ref, subject, f"{label} is a supply input that needs at least {need.limit.min_v:g} V against "
+                                         f"{_pin_label(ref, reference)} at all times ({_limit_phrase(pin, need.limit).rstrip(',')}), "
+                                         f"and {where}: there is no voltage across the supply", Severity.HIGH,
                                 [netlist_evidence(design, f"net {net}", f"{ref}.{number} is on this net"),
-                                 netlist_evidence(design, f"net {ground_net}", f"{ref}.{ground.number} is on this net"),
-                                 record_evidence(record, pin, "role supply_input"),
-                                 config_evidence(config, "rail_voltages", f"{net} and {ground_net} both {declared.min_v:g} V")],
-                                {"net": net, "aspect": "supply against own ground", "ground_pin": ground.number, **status})
+                                 netlist_evidence(design, f"net {reference_net}", f"{ref}.{reference.number} is on this net"),
+                                 record_evidence(record, pin, f"role supply_input; {need.limit.describe()}, applies always, "
+                                                              f"referred to pin {reference.number}"),
+                                 *([config_evidence(config, "rail_voltages", f"{net} and {reference_net} both {declared.min_v:g} V")]
+                                   if level else [])],
+                                {"net": net, "aspect": f"supply against pin {reference.number}", "reference_pin": reference.number,
+                                 **status})
+                    elif not need.established and beside:
+                        # Seen, and not judged: nothing the record states makes this a violation.
+                        undecided.append(f"is a supply input on the same net ({net}) as the part's ground pin "
+                                         f"{_pin_label(ref, beside[0])}; whether that is a violation is not established: "
+                                         f"{need.reason}")
                     elif net not in supplies and declared is None:
                         # Not declared either way. That contradicts nothing: the net may be a supply
                         # behind a filter or a switch. It is not established, so it is not a pass, and
                         # the engineer is told which declaration settles it.
                         undecided.append(f"is a supply input on net {net}, which is not in supply_nets and has no declared "
                                          "voltage; declare the net if it is a supply")
-                    elif not grounds:
-                        undecided.append(f"is a supply input on net {net}; the record names no ground pin that is on a net, "
-                                         "so the supply cannot be compared with the part's own reference")
-                    elif net not in supplies and any(g_net not in rails for _g, g_net in grounds):
-                        undecided.append(f"is a supply input on net {net}; the net of the part's ground pin has no declared "
-                                         "voltage, so the two cannot be compared")
+                    elif not need.established:
+                        pass  # on a declared net, and the record states nothing this check could contradict
+                    elif reference_net is None:
+                        undecided.append(f"is a supply input referred to {_pin_label(ref, reference)}, which is on no net")
+                    elif net not in supplies and reference_net not in rails:
+                        undecided.append(f"is a supply input on net {net}; the net of its reference pin "
+                                         f"{_pin_label(ref, reference)} has no declared voltage, so the two cannot be compared")
                     else:
-                        aspects.append("supply against own ground")
+                        aspects.append(f"supply against pin {reference.number}")
                 elif pin.role == "ground":
                     if declared is None:
                         undecided.append(f"is a ground pin on net {net}, which has no declared voltage")
@@ -271,7 +389,7 @@ class PinFunction(Rule):
                     others = [n.label for n in design.nets[net].nodes if (n.refdes, n.pin) != (ref, number)]
                     if others:
                         failed = True
-                        ev.fail(subject, f"{label} must not be connected, and it is on net {net} with "
+                        _raise(ev, fitting, ref, subject, f"{label} must not be connected, and it is on net {net} with "
                                          f"{', '.join(others[:6])}" + (" ..." if len(others) > 6 else ""), Severity.HIGH,
                                 [netlist_evidence(design, f"net {net}", f"{len(others) + 1} pins on this net"),
                                  record_evidence(record, pin, "connection must_not_connect")],
@@ -310,13 +428,15 @@ class PinFunction(Rule):
 
 class PinVoltageLimits(Rule):
     rule_id = "R-LIM-001"
-    version = "0.2.0"
+    version = "0.3.0"
     title = "Pin voltage limits against the declared rail voltages"
     description = (
         "For every pin with a continuous voltage limit in its pin record, on a net whose voltage range the engineer "
         "declared (rail_voltages): the range is compared with each limit. Outside an absolute maximum is a High "
-        "failure; above the upper end of a recommended range is a Medium failure. A pass names the limits compared "
-        "(absolute maximum, recommended maximum) and is a pass for those only. Not compared, and said so on every "
+        "failure; above the upper end of a recommended range is a Medium failure. A pass names each end of each "
+        "limit it compared, with its value and reference pin, and is a pass for those only: a finding about one "
+        "limit is closed only by a run that compared against that same limit, so a record changed to another value "
+        "or to no upper end does not close it. Not compared, and said so on every "
         "pin that has one: the lower end of a recommended range (whether the rail is high enough when the part is "
         "on; a rail that can be off does not violate it, so operating-range coverage is incomplete), transient "
         "limits, and limits that apply only in a stated state. A limit is judged only when the pin it is referred "
@@ -356,11 +476,12 @@ class PinVoltageLimits(Rule):
                     pulls.setdefault(here, []).append((ref, there))
         coverage = Coverage()
         undeclared: dict[str, list[str]] = {}
+        unjudged: dict[tuple[str, tuple[str, ...]], list[str]] = {}  # (part, reasons) -> pins
         for ref in sorted(design.components, key=natural_key):
             part = matches[ref]
             coverage.add(part)
             record = part.record
-            if record is None:
+            if record is None or _no_build(ev, fitting, ref):
                 continue
             for number in sorted(record.pins, key=natural_key):
                 pin = record.pins[number]
@@ -393,28 +514,30 @@ class PinVoltageLimits(Rule):
                                           "net declared at 0 V")
                         continue
                     absolute = limit.kind == "absolute_maximum"
-                    aspect = "absolute maximum" if absolute else "recommended maximum"
-                    over = limit.max_v is not None and high > limit.max_v
-                    under = absolute and limit.min_v is not None and low < limit.min_v
-                    if absolute or limit.max_v is not None:
-                        compared.append(aspect)
+                    # Each end that exists is compared, and named. An end the record does not give
+                    # is not compared and verifies nothing (A-97).
+                    upper = _endpoint(limit, "upper") if limit.max_v is not None else None
+                    lower = _endpoint(limit, "lower") if absolute and limit.min_v is not None else None
+                    compared += [aspect for aspect in (upper, lower) if aspect]
                     if not absolute and limit.min_v is not None:
                         # The lower end of a recommended range is where the part starts to work, not a
                         # stress limit: a rail that can be off does not violate it. Whether the rail is
                         # high enough when on needs the off state told apart from the operating state,
                         # which a declared range does not do. So it is named as not compared.
                         not_compared.append(f"the recommended minimum of {limit.min_v:g} V (operating range)")
+                    over = upper is not None and high > limit.max_v
+                    under = lower is not None and low < limit.min_v
                     if absolute and over:
                         over_absolute = True
-                    if over and not absolute and over_absolute:
-                        continue  # already reported against the absolute maximum
-                    if over or under:
-                        violations.append((limit, aspect, "exceeded" if over else "undercut"))
+                    if over and (absolute or not over_absolute):  # a recommended maximum is not reported on top of an absolute one
+                        violations.append((limit, upper, "exceeded"))
+                    if under:
+                        violations.append((limit, lower, "undercut"))
                 if violations:
                     worst = violations[0][0]  # absolute maxima are sorted first
                     absolute = worst.kind == "absolute_maximum"
                     ev.evaluated.add(subject)
-                    ev.fail(subject, f"{label}: {how}; "
+                    _raise(ev, fitting, ref, subject, f"{label}: {how}; "
                                      + "; ".join(f"{_limit_phrase(pin, limit)} is {what}"
                                                  + ("" if limit.kind == "absolute_maximum" else
                                                     " (a recommended limit, inside the absolute maximum)")
@@ -427,13 +550,19 @@ class PinVoltageLimits(Rule):
                             {"net": net, "seen_v": [low, high], "limit_v": [worst.min_v, worst.max_v], "kind": worst.kind,
                              "aspect": violations[0][1], "evidence_status": _status(part, pin)})
                 elif unresolved:
-                    ev.indeterminate(subject, f"{label} on net {net}: not judged; " + "; ".join(unresolved))
+                    # One line per part and reason, not one per pin: a mode-dependent limit on every
+                    # supply pin of a large part is one thing to know, not twenty (review round 15).
+                    unjudged.setdefault((ref, tuple(unresolved)), []).append(f"{number} ({pin.name})" if pin.name else number)
                 elif compared:
                     aspects = list(dict.fromkeys(compared))
                     _settle(ev, subject, part, aspects)
                     if not_compared:
-                        ev.note(subject, f"{label} on net {net}: within its {' and '.join(aspects)}. Not compared: "
+                        ev.note(subject, f"{label} on net {net}: within its " + "; ".join(aspects) + ". Not compared: "
                                          + "; ".join(not_compared), tuple(n.split(" (")[0].split(" of ")[0] for n in not_compared))
+        for (ref, reasons), pins in sorted(unjudged.items(), key=lambda item: (natural_key(item[0][0]), item[0][1])):
+            shown = ", ".join(pins[:12]) + (f" (+{len(pins) - 12} more)" if len(pins) > 12 else "")
+            ev.indeterminate(f"refdes:{ref}:limits", f"{ref}: {len(pins)} pin(s) on declared nets not judged ({shown}): "
+                                                     + "; ".join(reasons), context={"pins": len(pins)})
         for net in sorted(undeclared):
             pins = undeclared[net]
             shown = ", ".join(pins[:8]) + (f" (+{len(pins) - 8} more)" if len(pins) > 8 else "")
@@ -476,13 +605,19 @@ class PinVoltageLimits(Rule):
 
 class PinsOnNoNet(Rule):
     rule_id = "R-CONN-004"
-    version = "0.3.0"
+    version = "0.4.0"
     title = "Pins on no net"
     description = (
         "Every pin of every part that is on no net, from the complete pin list in the EDIF export. With a pin "
-        "record: a pin that must be connected is a High failure, unless no variant fits the part; a pin that may be "
+        "record, a pin alone on a net that holds no other pin counts as open too: being listed on a net is not "
+        "being connected. An open pin that must be connected is a High failure when some variant is established to "
+        "fit the part; indeterminate when fitting is unknown; not judged when no variant fits it. A pin that may be "
         "unused, has no internal connection or must not be connected is in order, on an approved record; a "
-        "state-dependent pin is indeterminate. Without a record nothing is a failure. Two cases are review leads, "
+        "state-dependent pin is indeterminate. A wired pin verifies only that a pin of another part is on its "
+        "net, in every build that fits this part, and not what it is wired to. A must-connect pin whose net holds "
+        "only parts that some such build leaves out is a failure for that build, and indeterminate where their "
+        "fitting is unknown; a pin tied only to other pins of its own part is indeterminate when it must "
+        "be connected. Without a record nothing is a failure. Two cases are review leads, "
         "each with the variants that fit the part: a part with no pin on any net, and a two-pin part that is not a "
         "connector with one pin on no net. They are true of the drawing; whether they are a defect in a build "
         "depends on fitting and intent. A part no variant fits is not judged. Any other part with a pin on no net "
@@ -535,15 +670,41 @@ class PinsOnNoNet(Rule):
             loose = sorted((p for p in inventory if (ref, p) not in net_of), key=natural_key)
             part = matches.get(ref, PartRecord(None, "no pin records were given"))
             record = part.record
-            if not loose:
+            # Being listed on a net is not being connected: a net that holds only this pin connects
+            # it to nothing. Where a record states a requirement, such a pin is as open as a pin on
+            # no net (review round 15, A-96). Without a record a single-pin net is R-CONN-001's.
+            alone = sorted((p for p in inventory if (ref, p) in net_of and len(design.nets[net_of[(ref, p)]].nodes) < 2),
+                           key=natural_key) if record is not None else []
+            open_pins = sorted(set(loose) | set(alone), key=natural_key)
+            # A net that holds two or more pins, all of this part: the pin is tied to its own part
+            # and to nothing else. That can be what the datasheet asks (an output fed back to an
+            # input) or two floating pins tied together. It is neither verified nor failed (own
+            # probe of the A-96 fix).
+            own_only = sorted((p for p in inventory if (ref, p) in net_of and p not in alone
+                               and all(n.refdes == ref for n in design.nets[net_of[(ref, p)]].nodes)),
+                              key=natural_key) if record is not None else []
+            # A pin is connected to another part in a build only when the build has that part. For
+            # each pin that shares its net with other parts: the builds that fit this part and none
+            # of them, and the builds where that is not known (own probe of the A-96 and A-100 fixes).
+            unbuilt: dict[str, tuple[list[str], list[str], list[str]]] = {}
+            if record is not None:
+                for p in inventory:
+                    if (ref, p) not in net_of or p in alone or p in own_only:
+                        continue
+                    others = sorted({n.refdes for n in design.nets[net_of[(ref, p)]].nodes if n.refdes != ref}, key=natural_key)
+                    absent_in, unknown_in = fitting.company(ref, others)
+                    if absent_in or unknown_in:
+                        unbuilt[p] = (others, absent_in, unknown_in)
+            if not open_pins and not own_only and not unbuilt:
                 ev.evaluated.add(subject)
                 if record is not None:
-                    # That a pin is on a net is read from the exports, not from the record, so it
-                    # holds whatever stands behind the record. It lets a finding on a pin that has
-                    # since been wired close.
+                    # That a pin shares its net with another pin is read from the exports, not from
+                    # the record, so it holds whatever stands behind the record. It lets a finding on
+                    # a pin that has since been wired close. It says nothing about what the pin is
+                    # wired to.
                     for p in inventory:
                         ev.evaluated.add(f"{subject}:pin:{p}")
-                        ev.verify(f"{subject}:pin:{p}", ("connection requirement",))
+                        ev.verify(f"{subject}:pin:{p}", (CONNECTED,))
                 continue
             coverage.add(part)
             never = fitting.never_fitted(ref)
@@ -580,26 +741,71 @@ class PinsOnNoNet(Rule):
                 continue
             for number in sorted(inventory, key=natural_key):
                 pin_subject = f"{subject}:pin:{number}"
-                if number not in loose:
-                    ev.evaluated.add(pin_subject)  # on a net: a fact of the exports, see above
-                    ev.verify(pin_subject, ("connection requirement",))
-                    continue
                 pin = record.pins[number]
                 label = _pin_label(ref, pin)
+                if number in own_only:
+                    if pin.connection == "must_connect":
+                        ev.indeterminate(pin_subject, f"{label} must be connected, and its net ({net_of[(ref, number)]}) holds "
+                                                      f"only other pins of {ref}. Whether that connects it to anything is "
+                                                      "not established")
+                    else:
+                        ev.evaluated.add(pin_subject)
+                    continue
+                if number in unbuilt:
+                    others, absent_in, unknown_in = unbuilt[number]
+                    net = net_of[(ref, number)]
+                    names = ", ".join(others)
+                    on_net = netlist_evidence(design, f"net {net}", f"{ref}.{number} and pins of {names} are on this net")
+                    if pin.connection != "must_connect":
+                        ev.evaluated.add(pin_subject)  # nothing is required of it, and nothing is verified
+                    elif absent_in:
+                        ev.evaluated.add(pin_subject)
+                        ev.fail(pin_subject, f"{label} is on net {net} with {names} and nothing else, and in "
+                                             f"{', '.join(absent_in)} {ref} is fitted and {names} "
+                                             f"{'is' if len(others) == 1 else 'are'} not: there the pin is connected to "
+                                             f"nothing, and {pin.authority()} requires it to be connected "
+                                             f"({pin.role.replace('_', ' ')})", Severity.HIGH,
+                                [on_net, record_evidence(record, pin, f"connection must_connect, role {pin.role}")],
+                                {"pin": number, "role": pin.role, "aspect": CONNECTED, "case": "the rest of the net is not fitted",
+                                 "others": others, "variants": absent_in, "fitting": fitting.facts(ref),
+                                 "evidence_status": _status(part, pin)})
+                    else:
+                        ev.indeterminate(pin_subject, f"{label} must be connected, and its net ({net}) holds only {names}, "
+                                                      f"whose fitting is not established in {', '.join(unknown_in)}. Whether "
+                                                      "the pin is connected to anything there is not established",
+                                         [on_net], {"pin": number, "case": "the rest of the net is of unknown fitting",
+                                                    "others": others, "variants": unknown_in})
+                    continue
+                if number not in open_pins:
+                    # Shares its net with a pin of another part, fitted in every build that fits this
+                    # one: a fact of the exports and the BOMs.
+                    ev.evaluated.add(pin_subject)
+                    ev.verify(pin_subject, (CONNECTED,))
+                    continue
+                how = ("is on no net" if number in loose else
+                       f"is alone on net {net_of[(ref, number)]}, which holds no other pin")
+                seen = report_evidence(report, f"component {ref}", f"pin {number} {how.replace('is ', '', 1)}")
                 if pin.connection == "state_dependent":
-                    ev.indeterminate(pin_subject, f"{label} is on no net; the record says that depends on: {pin.condition}")
+                    ev.indeterminate(pin_subject, f"{label} {how}; the record says that depends on: {pin.condition}")
                 elif pin.connection != "must_connect":
-                    _settle(ev, pin_subject, part, ("connection requirement",))
+                    _settle(ev, pin_subject, part, (OPEN_ALLOWED,))
                 elif never:
-                    ev.skip(pin_subject, f"{label} is on no net and must be connected, and no variant fits the part "
+                    ev.skip(pin_subject, f"{label} {how} and must be connected, and no variant fits the part "
                                          f"({where}): not judged")
+                elif not fitting.established(ref):
+                    # The pin is open and the record requires it connected. Whether any build has the
+                    # part is not established, and a finding is a statement about a build (A-100).
+                    ev.indeterminate(pin_subject, f"{label} {how}, and {pin.authority()} requires it to be connected "
+                                                  f"({pin.role.replace('_', ' ')}). Not raised as a finding: whether any "
+                                                  f"variant fits the part is not established ({where})",
+                                     [seen, record_evidence(record, pin, f"connection must_connect, role {pin.role}")],
+                                     {"pin": number, "case": "fitting not established", "fitting": fitting.facts(ref)})
                 else:
                     ev.evaluated.add(pin_subject)
-                    ev.fail(pin_subject, f"{label} is on no net, and {pin.authority()} requires it to be connected "
+                    ev.fail(pin_subject, f"{label} {how}, and {pin.authority()} requires it to be connected "
                                          f"({pin.role.replace('_', ' ')}); the part is {where}", Severity.HIGH,
-                            [report_evidence(report, f"component {ref}", f"pin {number} is on no net"),
-                             record_evidence(record, pin, f"connection must_connect, role {pin.role}")],
-                            {"pin": number, "role": pin.role, "aspect": "connection requirement",
+                            [seen, record_evidence(record, pin, f"connection must_connect, role {pin.role}")],
+                            {"pin": number, "role": pin.role, "aspect": CONNECTED,
                              "fitting": fitting.facts(ref), "evidence_status": _status(part, pin)})
         _finish(ev, coverage, "parts with a pin on no net")
         ev.reason = ev.reason.replace("part(s) have", "part(s) with a pin on no net have")

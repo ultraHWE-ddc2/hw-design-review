@@ -55,7 +55,14 @@ code from the inputs, so identical inputs give identical results.
 #: bound needs a bounded current and a reviewed envelope; only a layout rule is read as a layout directive;
 #: the report puts High findings first and says what stands behind each. Draft ruleset 1B-2026-11-30-d6;
 #: the frozen rules are unchanged (1A-2026-11-30-r10).
-__version__ = "0.15.0"
+#: 0.16.0: review round 15 (A-96 to A-101). A finding is closed only against the requirement it was raised
+#: on: a pass names the limit it compared, and a pin counts as connected only when a pin of another part is
+#: on its net. A build finding needs a variant established to fit the part. A supply input is judged against
+#: the reference pin and the always-applicable minimum its record states. Differing manufacturer parameters
+#: leave an identity unresolved; a blank evidence location or a placeholder digest is not evidence. The report
+#: separates what a run raised from what the register holds. Draft ruleset 1B-2026-11-30-d7; the frozen rules
+#: are unchanged (1A-2026-11-30-r10).
+__version__ = "0.16.0"
 
 #: Schema identifier every typed design file must declare.
 SCHEMA_DESIGN = "hwreview.design/1"

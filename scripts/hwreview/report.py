@@ -225,6 +225,41 @@ def grouped_findings(findings: list) -> list[tuple[str, list]]:
     return [(title, items) for title, items in groups if items]
 
 
+def closure_lines(closed, findings) -> list[str]:
+    """The lines of "Closed this run", with closures by a draft rule kept apart from the frozen ones.
+
+    A frozen 1A rule and a draft 1B rule close a finding by the same
+    mechanism, and the two closures are not worth the same: the draft rules
+    are not accepted by external review. They are listed apart so that a
+    closed draft-rule finding is not read as a verified fix (review round 15).
+    """
+    draft_rules = {r.rule_id for r in RULES_1B}
+
+    def listed(ids: list[str]) -> str:
+        return ", ".join(f"{i} ({findings[i].rule_id})" for i in ids) or "none"
+
+    by_draft = sorted(i for i in closed if findings[i].rule_id in draft_rules)
+    by_frozen = sorted(i for i in closed if findings[i].rule_id not in draft_rules)
+    return ["Each closed because the same rule passed on the same subject, for what the finding was raised on.",
+            "",
+            f"- By a frozen 1A rule ({len(by_frozen)}): {listed(by_frozen)}.",
+            f"- By a draft 1B rule ({len(by_draft)}), exploratory: {listed(by_draft)}. The draft rules are not accepted by "
+            "external review: read such a closure as a sign that the finding is fixed, and confirm it."]
+
+
+def left_unjudged_by_reason(run: RuleRun) -> list[tuple[str, int]]:
+    """A run's left-unjudged subjects counted by reason, most frequent first.
+
+    A reason that names its subject ("pin(s) 2 on no net ...") is its own
+    line; the reasons that repeat ("ldo.json is a DRAFT") are what the count
+    is for.
+    """
+    counts: dict[str, int] = {}
+    for reason in run.skipped.values():
+        counts[reason] = counts.get(reason, 0) + 1
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+
+
 def group_of(rule_id: str) -> str:
     return next((title for title, rules in FINDING_GROUPS if rule_id in rules), "Other")
 
@@ -257,15 +292,27 @@ def pin_check_statement(result: ReviewResult) -> str:
         return ""
     c = run.coverage
     matched = c["parts"] - c["with no pin record"]
-    raised = [f for f in result.register.findings.values() if f.is_blocking and f.rule_id in PIN_RULES]
-    unapproved = [f for f in raised if f.evidence_status != "approved pin record"]
-    leads = sum(len(r.leads) for r in result.runs if r.rule_id in PIN_RULES)
+    pin_runs = [r for r in result.runs if r.rule_id in PIN_RULES]
+    # What this run detected, apart from what the register still holds from earlier runs: an
+    # open finding this run did not raise again was not detected by it (review round 15).
+    raised = [f for r in pin_runs for f in r.failures]
+    now = {(r.rule_id, f.subject) for r in pin_runs for f in r.failures}
+    earlier = [f for f in result.register.findings.values()
+               if f.is_blocking and f.rule_id in PIN_RULES and (f.rule_id, f.subject) not in now]
+    unapproved = [f for f in raised if f.context.get("evidence_status") != "approved pin record"]
+    inferred = [f for f in raised if "inferred" in str(f.context.get("evidence_status", ""))]
+    leads = sum(len(r.leads) for r in pin_runs)
     return (f"**Exploratory pin checks.** Rule maturity: {', '.join(PIN_RULES)} are draft rules, not accepted by external "
             f"review. Evidence: pin records were matched to {matched} of {c['parts']} parts ({c['with an approved pin record']} "
             f"on an approved record, {c['with a DRAFT pin record']} on a DRAFT record, {c['with a provisional match']} on a "
-            f"provisional match). Raised: {len(raised)} potential violation(s), {len(unapproved)} of which rest on records "
-            f"that are not approved evidence, and {leads} review lead(s). Coverage: parts with no record, and requirements "
-            "the rules do not model, were not checked. Nothing here is a pass unless it rests on an approved record.")
+            f"provisional match). Raised by this run: {len(raised)} potential violation(s), {len(unapproved)} of which rest "
+            f"on records that are not approved evidence"
+            + (f" ({len(inferred)} on a requirement inferred with no datasheet read)" if inferred else "")
+            + f", and {leads} review lead(s). Open from earlier runs and not raised again by this one: {len(earlier)}. "
+            "Coverage: parts with no record were not checked against pin-record requirements, and requirements the rules "
+            "do not model were not checked at all. A judgment that rests on a pin record is a pass only on an approved "
+            "record. That a pin shares its net with a pin of another part is read from the exports and holds without one; it says "
+            "nothing about what the pin is wired to.")
 
 
 def to_markdown(result: ReviewResult) -> str:
@@ -373,13 +420,19 @@ def to_markdown(result: ReviewResult) -> str:
     lead_results = [(r.rule_id, item) for r in result.runs for item in r.leads]
 
     def finding_rows(items: list, with_group: bool) -> None:
-        add("| ID | Severity | Evidence status | Rule | " + ("About | " if with_group else "") + "Finding | Evidence | Lifecycle |")
-        add("| --- | --- | --- | --- | " + ("--- | " if with_group else "") + "--- | --- | --- |")
+        add("| ID | Severity | Evidence status | Rule | " + ("About | " if with_group else "")
+            + "Finding | Note on record | Evidence | Lifecycle |")
+        add("| --- | --- | --- | --- | " + ("--- | " if with_group else "") + "--- | --- | --- | --- |")
         for f in items:
             ev = "; ".join(f"{e['source']} {e['location']}: {e['claim']}" for e in f.evidence)
+            # A decision that is not a waiver (undecided, fix) is a person's note on an open
+            # finding: what is known beyond the exports, such as a drawing that disagrees with
+            # them. It is shown with the finding, not left in the register (review round 15).
+            d = f.decision
+            note = f"{d.disposition.value}, {d.by}: {d.rationale}" if d is not None and d.rationale else "-"
             add(f"| {f.finding_id} | {f.severity.value} | {_cell(f.evidence_status or '-')} | {f.rule_id} | "
                 + (f"{group_of(f.rule_id)} | " if with_group else "")
-                + f"{_cell(f.message)} | {_cell(ev)} | {f.lifecycle.value} |")
+                + f"{_cell(f.message)} | {_cell(note)} | {_cell(ev)} | {f.lifecycle.value} |")
         add("")
 
     add(f"## Open findings ({len(blocking)})")
@@ -478,7 +531,8 @@ def to_markdown(result: ReviewResult) -> str:
     if closed:
         add(f"## Closed this run ({len(closed)})")
         add("")
-        add("Each closed because the same rule passed on the same subject: " + ", ".join(sorted(closed)) + ".")
+        for line in closure_lines(closed, result.register.findings):
+            add(line)
         add("")
 
     noted = [(r.rule_id, n) for r in result.runs for n in r.notes]
@@ -490,6 +544,18 @@ def to_markdown(result: ReviewResult) -> str:
         add("")
         for rule_id, note in noted:
             add(f"- {rule_id} {note.subject}: {note.message}")
+        add("")
+
+    unjudged = [(r.rule_id, reason, count) for r in result.runs for reason, count in left_unjudged_by_reason(r)]
+    if unjudged:
+        add(f"## Left unjudged, by reason ({sum(count for _r, _why, count in unjudged)})")
+        add("")
+        add("Subjects a rule did not judge. None is a pass, and none can close a finding.")
+        add("")
+        add("| Rule | Subjects | Reason |")
+        add("| --- | --- | --- |")
+        for rule_id, reason, count in unjudged:
+            add(f"| {rule_id} | {count} | {_cell(reason)} |")
         add("")
 
     incomplete = [r for r in result.runs if r.outcome in (Outcome.INDETERMINATE, Outcome.UNSUPPORTED) or r.indeterminates]

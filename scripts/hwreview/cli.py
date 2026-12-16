@@ -232,8 +232,9 @@ def cmd_run(args: argparse.Namespace, out=None) -> int:
                         "Explain it before the baseline is accepted; the exporters may write rules differently, or the "
                         "files may come from different saved states")
                      + ("" if not directives.get("unverified_families") else
-                        ". Layout rule families not seen in a real export before, read by their shape and to be "
-                        f"verified: {', '.join(directives['unverified_families'])}"))
+                        ". UNVERIFIED METADATA on a net: " + ", ".join(directives["unverified_families"]) + ". These have "
+                        "the shape of a layout rule under a name not seen in a real export. The shape does not establish "
+                        "what they are. Find out before this export is counted as baseline evidence"))
     if pin_records is not None:
         matched = pin_records.match(design, review_inputs.boms, connectivity.pins if connectivity is not None else None,
                                     config.passive_value_prefixes)

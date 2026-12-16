@@ -440,23 +440,37 @@ Built since, as draft rules in layer 2: reviewed pin records
 (`--pin-records`), R-PIN-001 (pin-record contradictions), R-LIM-001 (pin
 voltage limits against the declared rails) and R-CONN-004 (pins on no net);
 and readers that accept the layout directives a real export carries. Review
-round 14 was their first external review. It accepted each **with changes**,
-raised A-86 to A-95 against them, and those changes are made
-(`1B-2026-11-30-d6`); they await re-review and are **not accepted for
-reliance**. What they may claim:
+rounds 14 and 15 reviewed them. Each accepted them **with changes** and
+raised findings (A-86 to A-95, then A-96 to A-101); those changes are made
+(`1B-2026-11-30-d7`); they await re-review and are **not accepted for
+reliance**. A blind test on a board with six known wiring errors raised one
+as a finding. What they may claim:
 
 - R-PIN-001 and R-LIM-001 judge only parts that have a pin record. R-CONN-004
   lists every pin on no net, and judges it against a record where there is
   one; without a record it gives review leads, not findings.
 - A result is a **failure** (a stated requirement contradicted), a **review
-  lead** (something to read, which can be deliberate) or a **pass**. A pass
-  is given only on an approved record matched to an established part. On a
-  draft record a subject is left unjudged, so a draft cannot close a finding.
+  lead** (something to read, which can be deliberate) or a **pass**. A
+  judgment that rests on a pin record is a pass only on an approved record
+  matched to an established part. On a draft record a subject is left
+  unjudged, so a draft cannot close a finding. One fact needs no record: that
+  a pin shares its net with a pin of another part is read from the exports.
+  It says the pin is connected, not that it is connected to the right thing.
+- A finding is closed only against the requirement it was raised on. A
+  record changed to state another limit, or to let a pin be unused, does not
+  close it; a person closes it by a recorded determination.
+- A finding is raised only for a part some variant is established to fit.
 - A finding shows its **evidence status** beside its severity. A High finding
   on a draft record is still to be acted on; it is not yet approved evidence.
 - The report says three things apart: how mature the rules are, what stands
-  behind the records, and how many parts the records reach. Parts with no
-  record, and requirements the rules do not model, were not checked.
+  behind the records, and how many parts the records reach. It also says
+  apart what this run raised and what the register still holds from earlier
+  runs. Parts with no record were not checked against pin-record
+  requirements, and requirements the rules do not model were not checked at
+  all.
+- What is known beyond the exports (a drawing that disagrees with them)
+  belongs on the finding: record it as an `undecided` decision with its
+  rationale, and the report shows it beside the finding.
 
 See `references/rules_1B.md`. Accepted by the reviewer to build, not yet
 built: the intended option of an option group (a change to a frozen rule, so

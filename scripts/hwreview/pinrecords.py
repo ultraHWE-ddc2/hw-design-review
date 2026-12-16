@@ -118,23 +118,34 @@ _MPN_PARAMETER = re.compile(r"^(?:manufacturer[ _]part[ _](?:number|no)|mfr[ _]p
 _MAKER_PARAMETER = re.compile(r"^(?:manufacturer|mfr)(?:[ _]name)?(?:[ _]?(?P<n>\d+))?$", re.IGNORECASE)
 
 
-def identity_parameters(parameters: Mapping[str, str]) -> list[tuple[str, str, str | None]]:
-    """(parameter name, part number, manufacturer or None) for every part-number parameter of a part."""
-    makers: dict[str, str] = {}
-    for name, value in parameters.items():
+def identity_parameters(parameters: Mapping[str, str]) -> tuple[list[tuple[str, str, str | None]], list[str]]:
+    """Every part-number parameter of a part, and every conflict among its manufacturer parameters.
+
+    Returns ``(found, conflicts)``. ``found`` holds (parameter name, part
+    number, manufacturer or None). A manufacturer belongs to the part number
+    with the same number; an unnumbered parameter and number 1 are one slot.
+
+    Every manufacturer parameter of a slot is a statement. Two that differ
+    (``Manufacturer = A`` beside ``Mfr = B``) leave the manufacturer of that
+    slot unresolved, whichever the export lists first: ``conflicts`` names
+    them, and no record is matched (review round 15, A-98).
+    """
+    makers: dict[str, dict[str, tuple[str, str]]] = {}  # slot -> manufacturer key -> (parameter name, text)
+    for name in sorted(parameters):
+        value = parameters[name]
         match = _MAKER_PARAMETER.match(name.strip())
         if match and value and value.strip():
-            makers.setdefault(match.group("n") or "", value.strip())
+            makers.setdefault(match.group("n") or "1", {}).setdefault(_key(value), (name, value.strip()))
+    conflicts = [f"{' and '.join(f'{name!r} = {text!r}' for name, text in sorted(stated.values()))}"
+                 for _slot, stated in sorted(makers.items()) if len(stated) > 1]
     found: list[tuple[str, str, str | None]] = []
     for name in sorted(parameters):
         match = _MPN_PARAMETER.match(name.strip())
         if match and parameters[name] and parameters[name].strip():
-            number = match.group("n") or ""
-            # An alternate's manufacturer is the one with its number; the first of a numbered list
-            # may also be written without a number.
-            maker = makers.get(number) or (makers.get("") if number == "1" else None) or (makers.get("1") if number == "" else None)
+            stated = makers.get(match.group("n") or "1", {})
+            maker = next(iter(stated.values()))[1] if len(stated) == 1 else None
             found.append((name, parameters[name].strip(), maker))
-    return found
+    return found, conflicts
 
 
 def is_identity_parameter(name: str) -> bool:
@@ -347,7 +358,7 @@ class PinRecordSet:
                   numeric_prefixes: frozenset[str] | None) -> tuple[list[IdentityEvidence], bool]:
         """Every statement of the part's identity, and whether it comes from the value field alone."""
         evidence = list(from_boms)
-        for name, mpn, maker in identity_parameters(comp.parameters):
+        for name, mpn, maker in identity_parameters(comp.parameters)[0]:
             evidence.append(IdentityEvidence(f"library parameter {name!r}", maker, mpn))
         if comp.mpn and comp.mpn.strip():
             maker = comp.manufacturer.strip() if comp.manufacturer and comp.manufacturer.strip() else None
@@ -366,6 +377,10 @@ class PinRecordSet:
         disputed = [n for n in comp.parameter_conflicts if is_identity_parameter(n)]
         if disputed:
             return PartRecord(None, f"the exports dispute {' and '.join(repr(n) for n in disputed)}")
+        conflicts = identity_parameters(comp.parameters)[1]
+        if conflicts:
+            return PartRecord(None, "the library parameters state more than one manufacturer for one part number: "
+                                    + "; ".join(conflicts))
         library = comp.parameters.get(LIBRARY_NAME)
         reference = comp.parameters.get(LIBRARY_REFERENCE)
         if not library or not reference:
@@ -438,6 +453,16 @@ def _number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return float(value)
+
+
+def _is_page(value: Any) -> bool:
+    """A page locator of an acceptable type: absent, text, or a whole number from 1."""
+    return value is None or isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool) and value >= 1)
+
+
+def _located(value: Any) -> bool:
+    """A location a reader can use: a page number, or text that is not blank."""
+    return (isinstance(value, int) and not isinstance(value, bool)) or (isinstance(value, str) and bool(value.strip()))
 
 
 def parse_record(document: Any, source: str) -> PinRecord:
@@ -543,9 +568,17 @@ def parse_record(document: Any, source: str) -> PinRecord:
             bad(f"{where}.evidence.sha256 must be the document's SHA-256 as 64 lower-case hex digits")
         elif evidence["basis"] == "inferred":
             incomplete.setdefault("rest on inference from a symbol or pin name, not on a datasheet", []).append(number)
+        elif not _is_page(evidence.get("page")) or not isinstance(evidence.get("section", ""), (str, type(None))):
+            # A location of the wrong type is a malformed record, not an incomplete one (A-99).
+            bad(f"{where}.evidence: page must be a page number or text such as '4' or '3 to 5', and section must be text")
         elif evidence.get("sha256") is None:
             incomplete.setdefault("give no SHA-256 of the document", []).append(number)
-        elif not any(evidence.get(k) not in (None, "") for k in ("page", "section")):
+        elif len(set(evidence["sha256"])) == 1:
+            # Sixty-four zeros have the form of a digest and are the digest of no document (own
+            # probe of the A-99 fix: a field that is present and says nothing).
+            incomplete.setdefault("give a placeholder, not the SHA-256 of a document", []).append(number)
+        elif not (_located(evidence.get("page")) or _located(evidence.get("section"))):
+            # Present and blank is no location: a reader cannot open the document at it.
             incomplete.setdefault("give no page or section", []).append(number)
         limits: list[PinLimit] = []
         raw_limits = raw.get("limits", [])
@@ -686,9 +719,13 @@ class Coverage:
         if self.with_record:
             text += (f" ({self.approved} approved, {self.drafts} from a DRAFT record, {self.provisional} matched "
                      "provisionally)")
-        return text + "; parts without a record are not covered by this rule"
+        return text + "; parts without a record are not checked against a record"
 
     def counts(self, parts: str = "parts") -> dict[str, int]:
         """The same, as counts for the report's coverage table."""
-        return {parts: self.total, "with an approved pin record": self.approved, "with a DRAFT pin record": self.drafts,
-                "with a provisional match": self.provisional, "with no pin record": sum(self.without.values())}
+        counts = {parts: self.total, "with an approved pin record": self.approved, "with a DRAFT pin record": self.drafts,
+                  "with a provisional match": self.provisional, "with no pin record": sum(self.without.values())}
+        # Why there is no record, by reason: the bulk have none written, and the few that nearly
+        # matched are the ones worth a look (review round 15).
+        counts.update({f"no pin record: {reason}": n for reason, n in sorted(self.without.items())})
+        return counts

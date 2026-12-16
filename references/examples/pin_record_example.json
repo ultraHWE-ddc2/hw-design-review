@@ -1,6 +1,6 @@
 {
   "schema": "hwreview.pinrecord/1",
-  "_comment": "An example pin record. The part, the datasheet and the engineer are invented, and the document digest is a placeholder. A real record is written from the datasheet, pin by pin, and signed by the engineer who checked it. The sign-off block is the engineer's approval: a tool or an assistant must never write one for a real record.",
+  "_comment": "An example pin record. The part, the datasheet and the engineer are invented; the document digest is the digest of a sentence, since there is no document. A real record is written from the datasheet, pin by pin, cites the SHA-256 of the PDF it was read from, and is signed by the engineer who checked it. The sign-off block is the engineer's approval: a tool or an assistant must never write one for a real record.",
   "identity": {
     "library_name": "Example.IntLib",
     "library_reference": "LDO-EXAMPLE",
@@ -41,7 +41,7 @@
       "evidence": {
         "document": "Example LDO datasheet",
         "revision": "C",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "sha256": "fe7a0cb60c930b58a236368cd20e28168e0320e47604747711f7156c6bd976bc",
         "page": "4",
         "section": "6.1 absolute maximum ratings",
         "basis": "quoted"
@@ -55,7 +55,7 @@
       "evidence": {
         "document": "Example LDO datasheet",
         "revision": "C",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "sha256": "fe7a0cb60c930b58a236368cd20e28168e0320e47604747711f7156c6bd976bc",
         "page": "4",
         "section": "5 pin functions",
         "basis": "quoted"
@@ -69,7 +69,7 @@
       "evidence": {
         "document": "Example LDO datasheet",
         "revision": "C",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "sha256": "fe7a0cb60c930b58a236368cd20e28168e0320e47604747711f7156c6bd976bc",
         "page": "4",
         "section": "5 pin functions",
         "basis": "quoted"
@@ -93,7 +93,7 @@
       "evidence": {
         "document": "Example LDO datasheet",
         "revision": "C",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "sha256": "fe7a0cb60c930b58a236368cd20e28168e0320e47604747711f7156c6bd976bc",
         "page": "4",
         "section": "6.1 absolute maximum ratings",
         "basis": "quoted"
@@ -109,7 +109,7 @@
         "revision": "C",
         "basis": "derived",
         "reasoning": "the pin table lists the pin as NC and gives no connection requirement",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "sha256": "fe7a0cb60c930b58a236368cd20e28168e0320e47604747711f7156c6bd976bc",
         "page": "4",
         "section": "5 pin functions"
       }
@@ -119,6 +119,6 @@
     "reviewed_by": "A. Engineer",
     "reviewed_on": "2026-12-07",
     "revision": 1,
-    "content_sha256": "346b59d3f382fc69d5e7a13fb543098a11b0875709130f7ead47cfb8d37473ed"
+    "content_sha256": "18ad03e3ea31eb13e4180345d4f952e8662a2c5bc532859158e1961f6154776f"
   }
 }

@@ -164,10 +164,13 @@ references, free text, a rule with text after its bracket) is refused: it is
 not read past because it sits where a directive would (round 14, A-94).
 
 Three rule families have been seen in real exports: `Length Constraint`,
-`Matched Net Lengths` and `Daisy Chain Stub Length`. A rule of the right
-shape under another name is read, since the shape leaves no room for
-connectivity, and is listed as `unverified_families`, to be checked against
-the exporter. Whether the exporter writes other shapes is not established.
+`Matched Net Lengths` and `Daisy Chain Stub Length`. A line of the same
+shape under another name is read as opaque metadata and listed as
+`unverified_families`. Its shape does not establish that it is a layout rule:
+`Supply Voltage [Value = 12]` has the shape. The run says so prominently, and
+an export that carries one is not accepted baseline evidence until someone
+has established what the family means. Whether the exporter writes other
+shapes is not established.
 
 Anything else is refused, as before. The directives carry no connectivity and
 are not evaluated by any rule. When an export carries any, the design file's

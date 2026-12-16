@@ -408,3 +408,30 @@ raw run counts toward criterion 1 with its raw hashes, the parser version,
 evidence for the directive grammar, matching pin inventory and connectivity,
 and an explanation of any directive difference.
 
+## Review round 15: no frozen rule changed
+
+Round 15 (on `1A-2026-11-30-r10`) raised nothing against the frozen rules.
+Its six findings (A-96 to A-101) are in the draft pin rules and the pin
+records, and are recorded in `rules_1B.md`. The baseline stays
+`1A-2026-11-30-r10`.
+
+Changes outside the rules, for every run:
+
+- **The report shows a note recorded on an open finding.** A decision that is
+  not a waiver (`undecided`, `fix`), with its rationale, appears beside the
+  finding under "Note on record". It is the place for what is known beyond
+  the exports, such as a drawing that disagrees with them. The finding stays
+  open and blocking.
+- **Left-unjudged subjects are counted by reason** in their own section.
+- **A layout rule under a name not seen in a real export** is reported as
+  unverified metadata. Its shape does not establish what it is, and an export
+  that carries one is not accepted baseline evidence until that is settled.
+
+Exit criteria after round 15: criterion 1 not accepted (same-saved-state raw
+reconciliation and the EDIF identifier clause; the narrowed directive grammar
+is accepted for the three observed families). Criterion 2 accepted with
+conditions for the frozen rules, the condition being the draft rules' closure
+paths, which round 15 found still open (A-96, A-97) and which are now
+changed. Criterion 3 accepted for the frozen rules. Reliance on layer 1
+passes is not lifted.
+

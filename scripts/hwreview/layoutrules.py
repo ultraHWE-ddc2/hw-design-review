@@ -17,9 +17,11 @@ number with an optional unit. Text of any other shape is not a layout rule:
 a line of node references, a bracket, free text.
 
 Three rule families have been seen in real exports (``KNOWN_FAMILIES``). A
-rule of the right shape with another name is read, since the shape leaves no
-room for connectivity, and is reported as a family not yet seen, to be
-verified against the exporter.
+line of the same shape under another name is read as opaque metadata and
+reported as an unverified family. Its shape does not establish what it is:
+``Supply Voltage [Value = 12]`` has the shape and is not a layout rule. An
+export that carries one is not accepted baseline evidence until someone has
+established what the family means (review round 15).
 """
 
 from __future__ import annotations

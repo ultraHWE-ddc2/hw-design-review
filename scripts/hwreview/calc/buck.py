@@ -705,11 +705,38 @@ def review(p: dict) -> list[Check]:
     # charge also moves with temperature, and whether the maximum on record is guaranteed over
     # the stage's range is a statement only the part's manufacturer evidence supports. OK needs
     # that statement reviewed and on record; without it the check stays at VERIFY (round 14).
-    envelope = fet["qg_c"].get("guaranteed_envelope")
+    # The statement belongs to the stage, not to the part record, and says what it covers in
+    # numbers: a gate voltage, drain voltage, drain current and junction temperature range. Each
+    # is compared with this stage, so a stage that changes beyond the reviewed envelope loses the
+    # OK instead of reusing an approval given for other conditions (round 15, point 10).
+    envelope = intent.get("gate_charge_envelope")
+    stage_tj = intent.get("junction_temperature_c")
+
+    def finite(value: Any) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
     if not (isinstance(envelope, dict) and all(isinstance(envelope.get(k), str) and envelope[k].strip()
-                                               for k in ("reviewed_by", "evidence", "conditions"))):
-        qg_gaps.append("no reviewed statement is on record that the maximum is guaranteed over this stage's operating "
-                       "conditions, temperature included (guaranteed_envelope: reviewed_by, evidence, conditions)")
+                                               for k in ("reviewed_by", "evidence"))):
+        qg_gaps.append("no reviewed gate-charge envelope for this stage is on record (intent.gate_charge_envelope: "
+                       "reviewed_by, evidence, vgs_v, vds_v, id_a, tj_min_c, tj_max_c)")
+    else:
+        for key, need, what, unit in (("vgs_v", drive_max, "gate voltage", "V"), ("vds_v", vin_max, "drain voltage", "V"),
+                                      ("id_a", i_peak_load, "drain current", "A")):
+            have = envelope.get(key)
+            if not finite(have):
+                qg_gaps.append(f"the reviewed envelope does not state the {what} it covers")
+            elif have < need:
+                qg_gaps.append(f"the reviewed envelope covers a {what} of {have:g} {unit}, below the {need:g} {unit} of this stage")
+        low, high = envelope.get("tj_min_c"), envelope.get("tj_max_c")
+        if not (finite(low) and finite(high) and low < high):
+            qg_gaps.append("the reviewed envelope does not state the junction temperature range it covers")
+        elif not (isinstance(stage_tj, dict) and finite(stage_tj.get("min")) and finite(stage_tj.get("max"))
+                  and stage_tj["min"] < stage_tj["max"]):
+            qg_gaps.append("the stage's junction temperature range is not declared (intent.junction_temperature_c), so "
+                           "whether the reviewed envelope covers it is not established")
+        elif low > stage_tj["min"] or high < stage_tj["max"]:
+            qg_gaps.append(f"the reviewed envelope covers {low:g} to {high:g} C, not the stage's {stage_tj['min']:g} to "
+                           f"{stage_tj['max']:g} C")
     qg_applicable = not qg_gaps
     checks.append(Check(
         "Q-2", "Gate-drive current",
@@ -725,8 +752,8 @@ def review(p: dict) -> list[Check]:
          ("Conditions the gate charge must cover", f"{drive_max:g} V gate, {vin_max:g} V drain, {i_peak_load:.1f} A drain current")],
         ["Igate = 2 x Qg x fsw, with the maximum gate charge on record",
          "The maximum bounds this stage when it was taken at a gate voltage, drain voltage and drain current each at or "
-         "above the stage's bounded figures, and a reviewed statement on record says it is guaranteed over the stage's "
-         "operating conditions, temperature included",
+         "above the stage's bounded figures, and the stage carries a reviewed envelope whose gate voltage, drain "
+         "voltage, drain current and junction temperature range each cover this stage",
          fet["qg_c"]["source"], ctrl["ivcc_max_a"]["source"],
          ctrl["vcc_v"]["source"] if not vccx else net["vccx_rail_v"]["source"]],
     ))

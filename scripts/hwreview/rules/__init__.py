@@ -46,7 +46,8 @@ RULES_1A: tuple[Rule, ...] = (
 #: Draft, not yet reviewed externally. See references/rules_1B.md.
 #: d5 adds the three rules that rest on reviewed pin records (rules/pins.py).
 #: d6 revises those three after their first external review (round 14, A-86 to A-95).
-RULESET_1B_ID = "1B-2026-11-30-d6"
+#: d7 revises them again after round 15 (A-96 to A-101).
+RULESET_1B_ID = "1B-2026-11-30-d7"
 
 RULES_1B: tuple[Rule, ...] = (
     CapacitorVoltageDerating(),
