@@ -299,6 +299,24 @@ python -I scripts/hwreview_cli.py parse-altium --netlist board.NET --name PCB123
    were invalidated because their facts or configuration changed, and which
    findings could not be re-verified and why.
 
+## Hand review
+
+The tool judges pin function and pin voltage limits only for parts that have
+an approved pin record, and does not check datasheet limits on external
+passives, mated connectors or footprints. When the user asks for a review beyond the
+tool's rules, or gives you a reviewer's comments to check, work through
+`references/hand_review_checklist.md` (12 checks, each a kind of defect that hand review has caught).
+Three rules hold for all of them:
+
+- **Hand findings are yours, not the tool's.** Report them in a separate
+  section, as found by hand review. They never change a rule outcome or a
+  label, and ground rules 1 to 4 still govern everything the tool reported.
+- **Trace every pin on the net** where a check needs the netlist. Follow each
+  series part to the net on its far side; do not stop at the first resistor.
+- **Verify before you state.** Every number comes from the manufacturer's
+  datasheet, specification or drawing, cited by document number, revision and
+  page. If you cannot read the source, say the check was not done.
+
 ## Layer 3: design calculations (trial)
 
 ```
@@ -376,6 +394,7 @@ python -I scripts/hwreview_cli.py calc-buck --stage stage.json --parts parts_lib
 - `references/rules_1B.md`: the three layers, the draft 1B rules and the layer 3 trial.
 - `references/design_schema.md`: the typed design file format and the Altium mapping.
 - `references/coverage_matrix.csv`: every check, its increment, and who covers it until built.
+- `references/hand_review_checklist.md`: checks made by hand, outside the tool, with how to evidence them.
 - `references/default_config.json`, `references/examples/`: starting files.
 
 ## Known limits of 1A
